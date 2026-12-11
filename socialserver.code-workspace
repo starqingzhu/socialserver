@@ -5,19 +5,19 @@
 		},
 		{
             "name": "common",
-            "path": "..\\common"
+            "path": "../common"
         },
         {
             "name": "pbcommon",
-            "path": "..\\pbcommon"
+            "path": "../pbcommon"
         },
         {
             "name": "golib",
-            "path": "..\\golib"
+            "path": "../golib"
         },
         {
             "name": "proto",
-            "path": "..\\Proto_MergeHope"
+            "path": "../Proto_MergeHope"
         }
 	],
 	"settings": {}
