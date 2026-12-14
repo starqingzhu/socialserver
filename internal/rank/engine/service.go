@@ -46,9 +46,11 @@ type Service struct {
 
 	// tierMap/infoMap 由 config.RobotTiers/RobotInfos 预建，供 findTier/robotAvatarInfo
 	// 做 O(1) 查找，替代机器人 tick（每秒×每机器人）时的线性扫描（第 12 条）。
-	// 构造后只读：RobotTiers/RobotInfos 当前不会被 UpdateConfig 修改。
-	tierMap map[int32]*RobotTierCfg
-	infoMap map[int64]*RobotInfoEntry
+	// 用 atomic.Value 而非裸 map：UpdateConfig（配置文件热加载）会整体替换它们，
+	// 而 findTier/robotAvatarInfo 在 tick 路径上无锁读取——裸 map 的替换与并发读构成数据竞争。
+	// Load 返回 nil 表示尚未构建（对应配置为空，查找自然未命中）。
+	tierMap atomic.Value // 实际类型 map[int32]*RobotTierCfg
+	infoMap atomic.Value // 实际类型 map[int64]*RobotInfoEntry
 
 	// cacheMu 保护以下几个与 s.mu（分组/成员的权威内存状态）无关的"软缓存"：
 	// 它们全部允许在有效期内返回陈旧数据，因此单独用一把锁，不与 s.mu 抢占。
@@ -84,11 +86,22 @@ type Service struct {
 	// 会持锁改写 CloseTime/GameEndTime，闭包直接读 s.config 就是一处新的数据竞争。
 	// 必须在持有 s.mu 时调用 refreshActivityEndLocked 同步。
 	activityEnd atomic.Int64
+
+	// openTime/closeTime/gameEndTime 是 config 三个时间字段的原子副本，与 activityEnd 同一
+	// 刷新点（refreshActivityEndLocked）。canUpdateScore/stateAt 在 UpsertScore 抢写锁**之前**
+	// 调用，tickGroupRobots/spawnRobotsForGroup 在锁外读 GameEndTime——这些路径直接读
+	// s.config 与 UpdateConfig 的写构成数据竞争（race detector 必报），统一改读这里的原子副本。
+	openTime    atomic.Int64
+	closeTime   atomic.Int64
+	gameEndTime atomic.Int64
 }
 
-// refreshActivityEndLocked 刷新 activityEnd 原子副本。必须在持有 s.mu 时调用
+// refreshActivityEndLocked 刷新时间字段的原子副本。必须在持有 s.mu 时调用
 // （NewService 构造期 / UpdateConfig 尾部），这是 s.config 时间字段仅有的两个写点。
 func (s *Service) refreshActivityEndLocked() {
+	s.openTime.Store(s.config.OpenTime)
+	s.closeTime.Store(s.config.CloseTime)
+	s.gameEndTime.Store(s.config.GameEndTime)
 	s.activityEnd.Store(settleAtOf(s.config.CloseTime, s.config.GameEndTime))
 }
 
@@ -119,14 +132,14 @@ func (s *Service) buildRobotLookupMaps() {
 		for i := range s.config.RobotTiers {
 			m[s.config.RobotTiers[i].TierID] = &s.config.RobotTiers[i]
 		}
-		s.tierMap = m
+		s.tierMap.Store(m)
 	}
 	if len(s.config.RobotInfos) > 0 {
 		m := make(map[int64]*RobotInfoEntry, len(s.config.RobotInfos))
 		for i := range s.config.RobotInfos {
 			m[s.config.RobotInfos[i].InfoID] = &s.config.RobotInfos[i]
 		}
-		s.infoMap = m
+		s.infoMap.Store(m)
 	}
 }
 
@@ -345,7 +358,11 @@ func (s *Service) recoverGroupData(ctx context.Context, groupID int32, instanceI
 	}
 
 	robotsCopy, _ := s.store.LoadRobots(groupID)
+	// 读锁内快照 RobotInfos：recoverGroupData 在 s.mu 之外运行（UpsertScore/ListGroupRank
+	// 的恢复分支直接调用），而 UpdateConfig 会持写锁替换该切片，直接读是数据竞争。
+	s.mu.RLock()
 	robotInfos := s.config.RobotInfos
+	s.mu.RUnlock()
 
 	items := make([]rank.RankScoreItem, 0, len(mongoScores)+len(robotsCopy))
 
@@ -389,11 +406,11 @@ func (s *Service) recoverGroupData(ctx context.Context, groupID int32, instanceI
 			RankCode:    s.config.RankCode,
 			BizId:       s.bizId(),
 			State:       rank.InstanceStateOpen,
-			OpenTime:    s.config.OpenTime,
-			CloseTime:   s.config.CloseTime,
-			GameEndTime: s.config.GameEndTime,
-			CreateTime:  s.config.OpenTime,
-			UpdateTime:  s.config.OpenTime,
+			OpenTime:    s.openTime.Load(),
+			CloseTime:   s.closeTime.Load(),
+			GameEndTime: s.gameEndTime.Load(),
+			CreateTime:  s.openTime.Load(),
+			UpdateTime:  s.openTime.Load(),
 			MemberCount: int64(len(items)),
 		}
 		if mongoInst, err2 := s.store.LoadGroupInst(groupID); err2 == nil && mongoInst != nil {
@@ -410,23 +427,23 @@ func (s *Service) recoverGroupData(ctx context.Context, groupID int32, instanceI
 }
 
 func (s *Service) stateAt(now int64) rank.InstanceStateType {
-	if s.config.OpenTime > 0 && now < s.config.OpenTime {
+	if open := s.openTime.Load(); open > 0 && now < open {
 		return rank.InstanceStateInit
 	}
-	if s.config.CloseTime > 0 && now >= s.config.CloseTime {
+	if close := s.closeTime.Load(); close > 0 && now >= close {
 		return rank.InstanceStateClosed
 	}
 	return rank.InstanceStateOpen
 }
 
 func (s *Service) canUpdateScore(now int64) rank.InstanceStateType {
-	if s.config.OpenTime > 0 && now < s.config.OpenTime {
+	if open := s.openTime.Load(); open > 0 && now < open {
 		return rank.InstanceStateInit
 	}
-	if s.config.CloseTime > 0 && now >= s.config.CloseTime {
+	if close := s.closeTime.Load(); close > 0 && now >= close {
 		return rank.InstanceStateClosed
 	}
-	if now > s.config.GameEndTime && s.config.GameEndTime > 0 {
+	if ge := s.gameEndTime.Load(); now > ge && ge > 0 {
 		return rank.InstanceStateSettled
 	}
 	return rank.InstanceStateOpen
@@ -436,11 +453,41 @@ func (s *Service) canUpdateScore(now int64) rank.InstanceStateType {
 // 读的是原子副本，因此可以在 s.mu 之外安全调用（Store 的 TTL 闭包正是这样做的）。
 func (s *Service) effectiveSettleAt() int64 { return s.activityEnd.Load() }
 
+// hasRobots 等价于 config.hasRobots()（tiers 与 infos 均非空），但读的是 atomic.Value
+// 预建映射。Tick 在 s.mu 之外运行，直接读 config 的 slice header 会与 UpdateConfig
+// 的切片替换构成数据竞争；buildRobotLookupMaps 只在对应切片非空时 Store 映射，
+// 因此两个映射均非 nil 恰好等价于原判断。
+func (s *Service) hasRobots() bool {
+	return s.tierMap.Load() != nil && s.infoMap.Load() != nil
+}
+
+// NeedsTick 报告本服务在 now 这一秒是否有事可做，供 Manager.tickServices 提交前做
+// 廉价过滤——"既无机器人、又远未到结算点、且已结算完毕"的服务不再每秒提交进协程池。
+// 只读原子值，可在 s.mu 之外调用；判断是保守的：返回 true 不保证有事，返回 false
+// 才承诺无事（漏 tick 的方向不会发生， NeedsTick=false 时 Tick 也必然全程短路）。
+func (s *Service) NeedsTick(now int64) bool {
+	settleAt := s.effectiveSettleAt()
+	if settleAt <= 0 {
+		return true // 非法配置：保留原每秒 warn 一次的兜底行为
+	}
+	if s.settledAt.Load() == settleAt {
+		return false // 已按当前配置结算完毕，Tick 必然在短路分支返回
+	}
+	if now < settleAt {
+		return s.hasRobots() // 未结束：只有机器人才需要每秒推进
+	}
+	return true // 到达/越过结算点：需要 close + settle
+}
+
 // Tick 推进活动时间轴：驱动机器人积分增长，到达 GameEndTime 后自动结算。
 func (s *Service) Tick(ctx context.Context, now int64) error {
-	s.mu.Lock()
-	s.ensureLoaded()
-	s.mu.Unlock()
+	// 与 WarmUp 相同的原子快路径：稳态下（已加载）不再获取 s.mu，
+	// 避免每秒与 UpsertScore 的写锁无谓争用。
+	if !s.loaded.Load() {
+		s.mu.Lock()
+		s.ensureLoaded()
+		s.mu.Unlock()
+	}
 
 	settleAt := s.effectiveSettleAt()
 	if settleAt <= 0 {
@@ -448,7 +495,7 @@ func (s *Service) Tick(ctx context.Context, now int64) error {
 		// 而不是"常驻活动"。创建入口已校验拒绝此配置，这里只是兜底：显式跳过而不是依赖
 		// settledAt 零值巧合短路，避免该行为在未来重构中被意外破坏。
 		zaplog.LoggerSugar.Warnf("rank engine: service rankCode=%s has settleAt<=0 (CloseTime=%d GameEndTime=%d), skipping tick",
-			s.config.RankCode, s.config.CloseTime, s.config.GameEndTime)
+			s.config.RankCode, s.closeTime.Load(), s.gameEndTime.Load())
 		return nil
 	}
 	if s.settledAt.Load() == settleAt {
@@ -456,7 +503,7 @@ func (s *Service) Tick(ctx context.Context, now int64) error {
 		return nil
 	}
 
-	if s.config.hasRobots() && now < settleAt {
+	if s.hasRobots() && now < settleAt {
 		// Multi-node guard: only one node ticks robots per second per service.
 		if s.store.TryLockRobotTick(now) {
 			s.tickAllRobots(ctx, now)
@@ -542,14 +589,16 @@ func (s *Service) UpsertScore(ctx context.Context, userID int64, totalScore int6
 	alreadyLoaded := s.loaded.Load()
 	s.mu.Unlock()
 
-	if alreadyLoaded && s.store.available() {
+	// rank:mb 驱逐检查合并进实例验证窗口：稳态下（60s 内已确认过实例存在）
+	// 不再每次写入都 EXISTS 一次；只在重新验证窗口顺带检查并恢复。
+	verified, err := s.ensureGroupInstance(ctx, instanceID, groupID, now)
+	if err != nil {
+		return err
+	}
+	if alreadyLoaded && verified && s.store.available() {
 		if mbExists, _ := s.store.RdbExists(rediskeys.GetRankMbKey(instanceID)); !mbExists {
 			s.recoverGroupData(ctx, groupID, instanceID)
 		}
-	}
-
-	if err := s.ensureGroupInstance(ctx, instanceID, groupID, now); err != nil {
-		return err
 	}
 	if err := s.rankService.BatchUpsertScore(ctx, instanceID, []rank.RankScoreItem{{
 		MemberId:   userID,
@@ -979,7 +1028,12 @@ func (s *Service) IsSettled() bool {
 	return true
 }
 
+// GetConfig 返回 config 的副本。必须加读锁：UpdateConfig 持写锁改写字段（含 slice header），
+// 无锁整 struct 拷贝与之并发构成数据竞争（race detector 必报）。
+// 注意：调用方不得持有 s.mu（RLock 与写锁互斥，写锁等待中的 RLock 会死锁）。
 func (s *Service) GetConfig() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.config
 }
 
@@ -990,6 +1044,12 @@ func (s *Service) RankDef() commonrank.Rank {
 }
 
 func (s *Service) GroupCount() int32 {
+	// HLEN O(1) 快路径：GM 列表页对每个服务调用一次，原实现是 HGETALL 全量拉取
+	// + 逐个 JSON 反序列化，成员/分组多时纯浪费。0 时回退原路径（Redis 可能刚丢数据，
+	// 从 Mongo/内存兜底，与原语义一致）。
+	if n := s.store.GroupCount(); n > 0 {
+		return n
+	}
 	if groups, err := s.store.LoadGroups(); err == nil {
 		return int32(len(groups))
 	}
@@ -1000,6 +1060,9 @@ func (s *Service) GroupCount() int32 {
 }
 
 func (s *Service) MemberCount() int32 {
+	if n := s.store.MemberCount(); n > 0 {
+		return n
+	}
 	allMembers, err := s.store.GetAllMembers()
 	if err != nil {
 		s.mu.Lock()

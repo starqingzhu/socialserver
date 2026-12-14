@@ -17,6 +17,7 @@ import (
 type fakeBizService struct {
 	bizType   string
 	tickCalls int32
+	skipTick  bool // true 时 NeedsTick 返回 false，模拟"已结算且无机器人"的空转服务
 }
 
 func (f *fakeBizService) BizType() string { return f.bizType }
@@ -27,7 +28,8 @@ func (f *fakeBizService) Tick(ctx context.Context, now int64) error {
 	atomic.AddInt32(&f.tickCalls, 1)
 	return nil
 }
-func (f *fakeBizService) IsSettled() bool { return false }
+func (f *fakeBizService) IsSettled() bool         { return false }
+func (f *fakeBizService) NeedsTick(now int64) bool { return !f.skipTick }
 
 // fakeRankService is a stub commonrank.Service that satisfies engine.NewService's
 // non-nil check. Its methods are never actually invoked in these tests: a degraded
@@ -82,6 +84,31 @@ func TestTickServicesRunsAllViaPoolEvenWhenPoolSmallerThanBatch(t *testing.T) {
 		if atomic.LoadInt32(&f.tickCalls) != 1 {
 			t.Fatalf("service %d: expected exactly 1 Tick call, got %d", i, f.tickCalls)
 		}
+	}
+}
+
+// TestTickServicesPrefilterSkipsIdleServices 验证 NeedsTick 前置过滤：
+// NeedsTick=false 的服务在提交协程池之前就被跳过（Tick 零调用、不占用池），
+// NeedsTick=true 的服务正常执行；periodic 检查不受过滤影响。
+func TestTickServicesPrefilterSkipsIdleServices(t *testing.T) {
+	withTestPool(t, 4, 8)
+
+	m := &Manager{
+		services:        make(map[string]RankBizService),
+		periodicHandler: periodic.NewHandler(nil, nil, nil),
+	}
+	idle := &fakeBizService{bizType: "idle", skipTick: true}
+	active := &fakeBizService{bizType: "active"}
+	m.services["a"] = idle
+	m.services["b"] = active
+
+	m.tickServices(context.Background(), time.Now().UnixMilli())
+
+	if got := atomic.LoadInt32(&idle.tickCalls); got != 0 {
+		t.Fatalf("NeedsTick=false 的服务不应被 Tick，got %d 次", got)
+	}
+	if got := atomic.LoadInt32(&active.tickCalls); got != 1 {
+		t.Fatalf("NeedsTick=true 的服务应被 Tick 一次，got %d 次", got)
 	}
 }
 

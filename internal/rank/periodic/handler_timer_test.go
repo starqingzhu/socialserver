@@ -45,12 +45,14 @@ func TestUntrackTimerRemovesFiredTimer(t *testing.T) {
 	h := NewHandler(nil, nil, nil)
 
 	done := make(chan struct{})
-	var timer *time.Timer
-	timer = time.AfterFunc(10*time.Millisecond, func() {
-		h.untrackTimer(timer)
+	// 用 atomic.Pointer 传递自引用：回调 goroutine 可能在 AfterFunc 返回（完成赋值）前
+	// 就开始执行，直接闭包捕获变量是数据竞争（-race 报 handler_timer_test timer 读写）。
+	var timer atomic.Pointer[time.Timer]
+	timer.Store(time.AfterFunc(10*time.Millisecond, func() {
+		h.untrackTimer(timer.Load())
 		close(done)
-	})
-	h.trackTimer(timer)
+	}))
+	h.trackTimer(timer.Load())
 
 	select {
 	case <-done:

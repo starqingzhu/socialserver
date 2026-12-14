@@ -28,7 +28,9 @@ func newMiniRedisMemberIndex(t *testing.T) (*MemberIndex, *miniredis.Miniredis) 
 func indexMembers(t *testing.T, mr *miniredis.Miniredis, userID int64) map[string]bool {
 	t.Helper()
 	got := map[string]bool{}
-	key := rediskeys.GetRankMemberIndexKey(userID)
+	// MemberIndex.Track 统一写多游戏隔离 key（gameId=0 即 "g0:" 前缀），
+	// 不能再用无前缀的 legacy key 读取，否则永远读不到条目。
+	key := rediskeys.GetGameRankMemberIndexKey(0, userID)
 	if !mr.Exists(key) {
 		return got
 	}
@@ -124,8 +126,8 @@ func TestRemoveUserEntriesMissingKeyIsHarmless(t *testing.T) {
 	if indexMembers(t, mr, present)[encodeMemberEntry(MemberEntry{BizType: "g2", ActID: 1, GroupID: 1})] {
 		t.Fatalf("有索引的那一个也没被删掉")
 	}
-	if mr.Exists(rediskeys.GetRankMemberIndexKey(40000)) {
-		t.Fatalf("为不存在的用户凭空创建了 key %s", rediskeys.GetRankMemberIndexKey(40000))
+	if mr.Exists(rediskeys.GetGameRankMemberIndexKey(0, 40000)) {
+		t.Fatalf("为不存在的用户凭空创建了 key %s", rediskeys.GetGameRankMemberIndexKey(0, 40000))
 	}
 }
 
@@ -135,7 +137,7 @@ func TestTrackRefreshesTTLEveryCall(t *testing.T) {
 	idx, mr := newMiniRedisMemberIndex(t)
 
 	idx.Track(0, 50001, MemberEntry{BizType: "g2", ActID: 1, GroupID: 1})
-	key := rediskeys.GetRankMemberIndexKey(50001)
+	key := rediskeys.GetGameRankMemberIndexKey(0, 50001)
 	if ttl := mr.TTL(key); ttl <= 0 {
 		t.Fatalf("%s 的 TTL=%v ⇒ 永久 key（缺陷 8）", key, ttl)
 	}

@@ -123,13 +123,23 @@ func (s *Service) tickGroupScores(ctx context.Context, groupID int32, instanceID
 // spawnRobotsForGroup 为指定分组生成机器人并持久化到 Redis。
 // 若距玩法结束时间不足任意一档 LockTokenTime，则跳过该档机器人的生成。
 func (s *Service) spawnRobotsForGroup(ctx context.Context, groupID int32, capacity int32, now int64) error {
-	plan := buildRobotSpawnPlan(s.config.RobotTiers, capacity)
+	// 先在读锁内快照需要的配置引用：本函数在 s.mu 之外运行（由 UpsertScore 解锁后调用），
+	// 而 UpdateConfig 会持写锁替换 RobotTiers/RobotInfos 切片——直接读 s.config 是数据竞争。
+	// tierMap/infoMap 本身是 atomic.Value 可无锁读，但 buildRobotSpawnPlan/pickRobotInfo
+	// 遍历的是 s.config 里的切片，这里统一用读锁拷出引用（本路径每组只走一次，非热路径）。
+	s.mu.RLock()
+	tiers := s.config.RobotTiers
+	robotInfos := s.config.RobotInfos
+	gameEndTime := s.config.GameEndTime
+	s.mu.RUnlock()
+
+	plan := buildRobotSpawnPlan(tiers, capacity)
 	if len(plan) == 0 {
 		return nil
 	}
 
 	instanceID := s.groupInstanceID(groupID)
-	if err := s.ensureGroupInstance(ctx, instanceID, groupID, now); err != nil {
+	if _, err := s.ensureGroupInstance(ctx, instanceID, groupID, now); err != nil {
 		return fmt.Errorf("ensure group instance: %w", err)
 	}
 
@@ -152,8 +162,6 @@ func (s *Service) spawnRobotsForGroup(ctx context.Context, groupID int32, capaci
 	var scoreItems []rank.RankScoreItem
 	var newRobots []*robotState
 
-	gameEndTime := s.config.GameEndTime
-
 	for _, entry := range plan {
 		tier := s.findTier(entry.TierID)
 		if tier == nil {
@@ -165,7 +173,7 @@ func (s *Service) spawnRobotsForGroup(ctx context.Context, groupID int32, capaci
 		}
 		for i := int32(0); i < entry.Count; i++ {
 			robotIndex++
-			info, ok := pickRobotInfo(s.config.RobotInfos, usedInfoIDs)
+			info, ok := pickRobotInfo(robotInfos, usedInfoIDs)
 			if !ok {
 				break
 			}
@@ -264,6 +272,7 @@ func (s *Service) tickGroupRobots(ctx context.Context, groupID int32, instanceID
 
 	var updates []rank.RankScoreItem
 	var changed []*robotState
+	gameEnd := s.gameEndTime.Load() // 原子副本：本函数在 s.mu 之外运行
 	for _, robot := range robots {
 		tier := s.findTier(robot.TierID)
 		if tier == nil {
@@ -272,7 +281,7 @@ func (s *Service) tickGroupRobots(ctx context.Context, groupID int32, instanceID
 		oldScore := robot.Score
 		oldPending := robot.PendingScore
 		oldLastGrowAt := robot.LastGrowAt
-		newScore := tickRobotScore(robot, tier, firstScore, realFirstScore, nowMs, s.config.GameEndTime)
+		newScore := tickRobotScore(robot, tier, firstScore, realFirstScore, nowMs, gameEnd)
 		scoreChanged := newScore != oldScore
 		stateChanged := scoreChanged || robot.PendingScore != oldPending || robot.LastGrowAt != oldLastGrowAt
 		if stateChanged {
@@ -300,12 +309,14 @@ func (s *Service) tickGroupRobots(ctx context.Context, groupID int32, instanceID
 
 // robotAvatarInfo 根据机器人状态构造正确的 AvatarInfo：userId 使用负数 memberID。
 func (s *Service) robotAvatarInfo(robot *robotState) *rank.AvatarInfo {
-	if info, ok := s.infoMap[robot.InfoID]; ok {
-		return &rank.AvatarInfo{
-			UserId: robot.MemberID,
-			Name:   info.Name,
-			Avatar: info.Avatar,
-			Frame:  info.Frame,
+	if v := s.infoMap.Load(); v != nil {
+		if info, ok := v.(map[int64]*RobotInfoEntry)[robot.InfoID]; ok {
+			return &rank.AvatarInfo{
+				UserId: robot.MemberID,
+				Name:   info.Name,
+				Avatar: info.Avatar,
+				Frame:  info.Frame,
+			}
 		}
 	}
 	return &rank.AvatarInfo{UserId: robot.MemberID}
@@ -313,5 +324,8 @@ func (s *Service) robotAvatarInfo(robot *robotState) *rank.AvatarInfo {
 
 // findTier 在配置中查找指定档次，未找到时返回 nil。
 func (s *Service) findTier(tierID int32) *RobotTierCfg {
-	return s.tierMap[tierID]
+	if v := s.tierMap.Load(); v != nil {
+		return v.(map[int32]*RobotTierCfg)[tierID]
+	}
+	return nil
 }

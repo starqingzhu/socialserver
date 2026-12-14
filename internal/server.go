@@ -106,6 +106,12 @@ func (s *Server) loadRedisConfig(cfg *yamlcfg.YamlCfg) error {
 	if len(config.Default.RedisCfg.RedisAddrs) == 0 {
 		return fmt.Errorf("no valid redis address after parsing")
 	}
+	// 连接池显式调大：yamlcfg 默认值 PoolSize=10 对"每秒 tick × N 服务 + 全游戏玩家
+	// 写入/查询"的并发模型偏小，池满后 4s PoolTimeout 会直接表现为请求超时。
+	// MaxActive=0 表示不额外设上限（go-redis 以 PoolSize 为准）。
+	config.Default.RedisCfg.RedisMaxIdle = 20
+	config.Default.RedisCfg.RedisMaxActive = 0
+	config.Default.RedisCfg.RedisPoolSize = 100
 	zaplog.LoggerSugar.Infof("loadRedisConfig: loaded redis addresses %v", config.Default.RedisCfg.RedisAddrs)
 	return nil
 }

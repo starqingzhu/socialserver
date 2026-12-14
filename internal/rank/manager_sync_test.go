@@ -78,8 +78,9 @@ func newCleanupOrderFixture(t *testing.T, bizType BizType, actID int32) (*Manage
 	m.rankService = &fakeCleanupRankService{}
 
 	const userID, groupID = int64(70001), int32(2)
-	// Manager 侧统一用 "{bizType}_{actID}" 作为 bizId（forceCleanupOrphan 同款写法）。
-	bizID := fmt.Sprintf("%s_%d", bizType, actID)
+	// 与 engine.Store 的 bizId 同格式（多游戏前缀 g{gameId}_）：cleanupServiceData 通过
+	// svc.GetAllMembers() 读的就是这个 key，写成旧格式会导致前置数据相互看不见。
+	bizID := NewGameBizKey(0, bizType, actID).BizId()
 	if _, err := rdb.HSet(rediskeys.GetRankMembersKey(bizID), fmt.Sprint(userID), fmt.Sprint(groupID)); err != nil {
 		t.Fatalf("HSet rank:members: %v", err)
 	}
@@ -101,7 +102,7 @@ func TestCleanupServiceDataRemovesIndexBeforeCleanup(t *testing.T) {
 	if indexMembers(t, mr, userID)[entry] {
 		t.Fatalf("cleanupServiceData 之后索引条目 %s 仍存在 ⇒ 索引清理没有跑在 rank:members 被删之前", entry)
 	}
-	if exists, _ := rdb.Exists(rediskeys.GetRankMembersKey("eorder_1")); exists {
+	if exists, _ := rdb.Exists(rediskeys.GetRankMembersKey(NewGameBizKey(0, "eorder", 1).BizId())); exists {
 		t.Fatalf("cleanupServiceData 之后 rank:members 仍存在 ⇒ Cleanup 没有生效")
 	}
 }
@@ -140,7 +141,7 @@ func TestForceCleanupOrphanRemovesIndexBeforeCleanup(t *testing.T) {
 	if indexMembers(t, mr, userID)[entry] {
 		t.Fatalf("forceCleanupOrphan 之后索引条目 %s 仍存在 ⇒ 它与 cleanupServiceData 的顺序不一致", entry)
 	}
-	if exists, _ := rdb.Exists(rediskeys.GetRankMembersKey("eorphan_1")); exists {
+	if exists, _ := rdb.Exists(rediskeys.GetRankMembersKey(NewGameBizKey(0, "eorphan", 1).BizId())); exists {
 		t.Fatalf("forceCleanupOrphan 之后 rank:members 仍存在")
 	}
 }

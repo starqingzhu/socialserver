@@ -14,4 +14,7 @@ type RankBizService interface {
 	GetMemberRank(ctx context.Context, userID int64) (*commonrank.RankMemberSnapshot, int32, error)
 	Tick(ctx context.Context, now int64) error
 	IsSettled() bool
+	// NeedsTick 报告 now 这一秒是否有事可做，供 Manager.tickServices 提交协程池前
+	// 做廉价过滤（见 engine.Service.NeedsTick）。必须只读原子状态、不得阻塞。
+	NeedsTick(now int64) bool
 }

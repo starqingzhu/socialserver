@@ -266,6 +266,32 @@ func (st *Store) IncrRealCount(group *Group) (int32, error) {
 	return group.RealCount, nil
 }
 
+// GroupCount 返回分组数量（HLEN，O(1)）。
+// 返回 0 表示 key 不存在或为空——调用方需要区分"真没有"与"Redis 丢了"时
+// 应继续走 LoadGroups 的回填路径（同 GetAllMembers 的约定）。
+func (st *Store) GroupCount() int32 {
+	if !st.available() {
+		return 0
+	}
+	n, err := st.rdb.HLen(rediskeys.GetRankGroupsKey(st.bizId))
+	if err != nil {
+		return 0
+	}
+	return int32(n)
+}
+
+// MemberCount 返回成员数量（HLEN，O(1)），语义同 GroupCount。
+func (st *Store) MemberCount() int32 {
+	if !st.available() {
+		return 0
+	}
+	n, err := st.rdb.HLen(rediskeys.GetRankMembersKey(st.bizId))
+	if err != nil {
+		return 0
+	}
+	return int32(n)
+}
+
 func (st *Store) NextGroupID() (int32, error) {
 	if !st.available() {
 		return 0, fmt.Errorf("store not available")
@@ -625,11 +651,18 @@ func (st *Store) SaveRobots(groupID int32, robots []*robotState) error {
 		return nil
 	}
 	key := rediskeys.GetRankRobotsKey(st.bizId, groupID)
+	// 逐条 HSET + EXPIRE 合并进一次 pipeline：机器人 tick 每 2s 每分组触发一次，
+	// 原实现 N 个机器人 N+1 次独立往返，合并后恒为 1 次。
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
 	for _, r := range robots {
 		data, _ := json.Marshal(r)
-		st.rdb.HSet(key, strconv.FormatInt(r.MemberID, 10), string(data))
+		pipe.HSet(ctx, key, strconv.FormatInt(r.MemberID, 10), string(data))
 	}
-	st.expireKey(key)
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: save robots bizId=%s group=%d: %v", st.bizId, groupID, err)
+	}
 
 	if st.hasMongo() {
 		st.dao.SaveRobots(st.bizId, groupID, robots)
@@ -893,7 +926,8 @@ func (st *Store) AtomicClaim(userID int64, now int64) (claimed bool, claimTime i
 	claimsKey := rediskeys.GetRankClaimsKey(st.bizId)
 
 	// Atomic Redis check-and-set; handles null sentinel and concurrent claims.
-	result, evalErr := st.rdb.Eval("", atomicClaimScript, []string{claimsKey}, uidStr, nowStr, nullCacheEntry)
+	// EvalCached：领奖是玩家热路径，全量 Lua 文本只应在首启时发送一次。
+	result, evalErr := st.rdb.EvalCached("", atomicClaimScript, []string{claimsKey}, uidStr, nowStr, nullCacheEntry)
 	if evalErr != nil {
 		return false, 0, evalErr
 	}

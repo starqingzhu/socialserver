@@ -42,6 +42,7 @@ func (b *blockingRankService) GetMemberRank(ctx context.Context, userID int64) (
 
 func (b *blockingRankService) Tick(ctx context.Context, now int64) error { return nil }
 func (b *blockingRankService) IsSettled() bool                           { return false }
+func (b *blockingRankService) NeedsTick(now int64) bool                   { return true }
 
 // mustAcquireManagerLock 断言在当前协程之外，m.mu 可以被独占获取。
 // 之所以用写锁而不是读锁：读锁与其他读者共存，证明不了「锁已释放」。
@@ -72,7 +73,7 @@ func TestGetMemberRankEntriesDoesNotHoldLockDuringIO(t *testing.T) {
 
 	m := &Manager{
 		memberIndex:    idx,
-		services:       map[string]RankBizService{"blocking:1": blocking},
+		services:       map[string]RankBizService{NewGameBizKey(0, "blocking", 1).String(): blocking},
 		engineServices: map[string]*engine.Service{},
 	}
 
@@ -163,7 +164,7 @@ func TestConcurrentRegisterEngineReturnsSingleInstance(t *testing.T) {
 	}
 
 	m.mu.RLock()
-	registered := m.engineServices["concreg:1"]
+	registered := m.engineServices[NewGameBizKey(0, "concreg", 1).String()]
 	m.mu.RUnlock()
 	if registered != first {
 		t.Fatalf("注册表里存的不是返回给调用方的那一个（%p ≠ %p）", registered, first)

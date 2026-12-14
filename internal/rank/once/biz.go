@@ -33,3 +33,7 @@ func (b *BizService) Tick(ctx context.Context, now int64) error {
 func (b *BizService) IsSettled() bool {
 	return b.Svc.IsSettled()
 }
+
+func (b *BizService) NeedsTick(now int64) bool {
+	return b.Svc.NeedsTick(now)
+}

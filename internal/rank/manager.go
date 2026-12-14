@@ -226,8 +226,16 @@ func (m *Manager) tickServices(ctx context.Context, now int64) {
 	}
 
 	var wg sync.WaitGroup
+	submitted := 0
 	for _, svc := range svcs {
 		s := svc
+		// 廉价前置过滤（NeedsTick 只读原子值）：已结算完毕、无机器人且未到期中的
+		// 服务不再每秒提交进协程池——池提交、goroutine 调度和 Tick 里的抢锁
+		// 在稳态下全部省掉。
+		if !s.NeedsTick(now) {
+			continue
+		}
+		submitted++
 		wg.Add(1)
 		if err := gpool.Global.SubmitWaitTimeout(ctx, func() {
 			defer wg.Done()
@@ -239,7 +247,9 @@ func (m *Manager) tickServices(ctx context.Context, now int64) {
 			zaplog.LoggerSugar.Warnf("rank: tick submit skipped (pool busy), will retry next tick: %v", err)
 		}
 	}
-	wg.Wait()
+	if submitted > 0 {
+		wg.Wait()
+	}
 
 	m.tickPeriodicActivities(ctx, now) // 仍在全部 Tick 完成后执行
 }
@@ -1063,6 +1073,34 @@ func (m *Manager) warmUpAllServices(ctx context.Context) {
 	zaplog.LoggerSugar.Infof("rank: warmUpAllServices completed, services=%d", len(svcs))
 }
 
+// handleDeleteEvent 处理一条排行榜删除事件（bizKey 为 FormatLogicalKey 格式 "g{gameId}_{bizType}:{actID}"）。
+// 从订阅循环中抽出以便单测直接驱动。
+//
+// bizType/actID 必须取自 svc.GetConfig() 而不是解析 bizKey：bizKey 带 "g{gameId}_" 前缀，
+// 按冒号切分得到的 "g1_balloon" 不是真实 bizType，而成员索引条目当初是用真实 bizType 写入的，
+// 两者不匹配会让 RemoveUserEntries 静默清不掉（只能靠 7 天 TTL 兜底）。
+func (m *Manager) handleDeleteEvent(bizKey string) {
+	if bizKey == "" {
+		return
+	}
+
+	m.mu.Lock()
+	svc, ok := m.engineServices[bizKey]
+	if ok {
+		delete(m.services, bizKey)
+		delete(m.engineServices, bizKey)
+	}
+	m.mu.Unlock()
+
+	m.periodicHandler.RemoveState(bizKey)
+
+	if ok {
+		zaplog.LoggerSugar.Infof("rank: subscribeDeleteEvents received delete bizKey=%s, cleaning up", bizKey)
+		cfg := svc.GetConfig()
+		m.cleanupServiceData(svc, BizType(cfg.BizType), cfg.ActID)
+	}
+}
+
 // subscribeDeleteEvents 订阅排行榜删除广播，收到消息后立即在本节点移除对应 Service。
 // 连接断开后自动重连，与 subscribeCreateEvents 保持一致。
 func (m *Manager) subscribeDeleteEvents() {
@@ -1099,35 +1137,7 @@ func (m *Manager) subscribeDeleteEvents() {
 					zaplog.LoggerSugar.Warnf("rank: delete channel closed, reconnecting")
 					break loop
 				}
-				bizKey := msg.Payload
-				if bizKey == "" {
-					continue
-				}
-				sep := strings.LastIndex(bizKey, ":")
-				if sep <= 0 {
-					continue
-				}
-				bizType := BizType(bizKey[:sep])
-				actIDInt, err := strconv.ParseInt(bizKey[sep+1:], 10, 32)
-				if err != nil {
-					continue
-				}
-				actID := int32(actIDInt)
-
-				m.mu.Lock()
-				svc, ok := m.engineServices[bizKey]
-				if ok {
-					delete(m.services, bizKey)
-					delete(m.engineServices, bizKey)
-				}
-				m.mu.Unlock()
-
-				m.periodicHandler.RemoveState(bizKey)
-
-				if ok {
-					zaplog.LoggerSugar.Infof("rank: subscribeDeleteEvents received delete bizKey=%s, cleaning up", bizKey)
-					m.cleanupServiceData(svc, bizType, actID)
-				}
+				m.handleDeleteEvent(msg.Payload)
 			}
 		}
 		ps.Close()

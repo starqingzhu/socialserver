@@ -89,12 +89,16 @@ const instanceVerifyInterval = 60 * 1000
 // ensureGroupInstance 确保 instanceID 对应的 rank 实例已存在（不存在则创建）。
 // 命中有效期内的正向缓存时跳过 GetInstance，避免每次 UpsertScore 都产生一次 Redis RTT
 // （第 03 条）。
-func (s *Service) ensureGroupInstance(ctx context.Context, instanceID string, groupID int32, now int64) error {
+//
+// 第二个返回值为「本次是否真的回源 Redis 确认过实例存在」：调用方据此把昂贵的
+// 关联 key 检查（如 rank:mb 是否被驱逐）合并进同一个验证窗口——稳态下每次写入
+// 少一次 EXISTS 往返，只在每 instanceVerifyInterval 重新验证时顺带检查。
+func (s *Service) ensureGroupInstance(ctx context.Context, instanceID string, groupID int32, now int64) (bool, error) {
 	s.cacheMu.RLock()
 	st, ok := s.instanceStates[instanceID]
 	s.cacheMu.RUnlock()
 	if ok && now-st.verifiedAt < instanceVerifyInterval {
-		return nil
+		return false, nil
 	}
 
 	inst, err := s.rankService.GetInstance(ctx, instanceID)
@@ -102,29 +106,29 @@ func (s *Service) ensureGroupInstance(ctx context.Context, instanceID string, gr
 		// rank:inst 已在 Redis 中；同步持久化到 MongoDB（幂等，若已存在则覆盖更新）。
 		_ = s.store.SaveRankInst(groupID, *inst)
 		s.markInstanceVerified(instanceID, now)
-		return nil
+		return true, nil
 	}
 	if err != rank.ErrInstanceNotFound {
-		return err
+		return false, err
 	}
 	newInst := rank.RankInstance{
 		InstanceId:  instanceID,
-		RankCode:    s.config.RankCode,
+		RankCode:    s.config.RankCode, // 构造后不可变，UpdateConfig 不改写
 		BizId:       s.bizId(),
 		State:       rank.InstanceStateOpen,
-		OpenTime:    s.config.OpenTime,
-		CloseTime:   s.config.CloseTime,
-		GameEndTime: s.config.GameEndTime,
+		OpenTime:    s.openTime.Load(),   // 原子副本：本函数在 s.mu 之外运行
+		CloseTime:   s.closeTime.Load(),
+		GameEndTime: s.gameEndTime.Load(),
 		CreateTime:  now,
 		UpdateTime:  now,
 	}
 	if openErr := s.rankService.OpenInstance(ctx, newInst); openErr != nil {
-		return openErr
+		return false, openErr
 	}
 	// 持久化新创建的实例元数据到 MongoDB。
 	_ = s.store.SaveRankInst(groupID, newInst)
 	s.markInstanceVerified(instanceID, now)
-	return nil
+	return true, nil
 }
 
 // markInstanceVerified 记录 instanceID 已在 now 时刻向 Redis 确认存在。

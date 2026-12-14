@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	commonrank "common/rank"
@@ -52,6 +53,41 @@ type Handler struct {
 	// 防止 Server 关闭后 timer 到期仍对已关闭的 Redis 连接发 EXPIRE/DEL 命令
 	// （见 docs/rank_optimization.md 第 07 条）。
 	timers []*time.Timer
+
+	// metaCache 缓存 GetPeriodicMetaFromRedis 的结果（TickAll 专用）。
+	// TickAll 每 tick（1s）对每个周期活动读一次 meta，而 meta 只在配置变更/轮次推进时才变，
+	// 5s 陈旧窗口内读旧值无害（cycleMinutes 同步本就允许滞后）。
+	metaCache   map[string]metaCacheEntry
+	metaCacheMu sync.Mutex
+}
+
+// metaCacheTTL 是 TickAll 读取周期元数据的本地缓存有效期。
+const metaCacheTTL = 5 * time.Second
+
+type metaCacheEntry struct {
+	meta   PeriodicMeta
+	ok     bool
+	expiry time.Time
+}
+
+// getPeriodicMetaCached 带 5s 缓存的 GetPeriodicMetaFromRedis，仅供 TickAll 使用；
+// 恢复路径（tryRecoverPeriodicFromRedis）仍直读 Redis，拿到最新值。
+func (h *Handler) getPeriodicMetaCached(logicalKey string) (PeriodicMeta, bool) {
+	h.metaCacheMu.Lock()
+	if e, ok := h.metaCache[logicalKey]; ok && time.Now().Before(e.expiry) {
+		h.metaCacheMu.Unlock()
+		return e.meta, e.ok
+	}
+	h.metaCacheMu.Unlock()
+
+	meta, ok := h.GetPeriodicMetaFromRedis(logicalKey)
+	h.metaCacheMu.Lock()
+	if h.metaCache == nil {
+		h.metaCache = make(map[string]metaCacheEntry)
+	}
+	h.metaCache[logicalKey] = metaCacheEntry{meta: meta, ok: ok, expiry: time.Now().Add(metaCacheTTL)}
+	h.metaCacheMu.Unlock()
+	return meta, ok
 }
 
 // NewHandler 创建 Handler。registry 由 Manager 实现并传入。
@@ -104,6 +140,9 @@ func (h *Handler) Clear() {
 	timers := h.timers
 	h.timers = nil
 	h.mu.Unlock()
+	h.metaCacheMu.Lock()
+	h.metaCache = nil
+	h.metaCacheMu.Unlock()
 	for _, t := range timers {
 		t.Stop()
 	}
@@ -204,8 +243,9 @@ func (h *Handler) TickAll(ctx context.Context, now int64) {
 	h.mu.RUnlock()
 
 	for _, state := range states {
-		// 同步周期：若 Redis meta 中的周期与本地不同，更新本地（用于未来轮次计算）
-		if meta, ok := h.GetPeriodicMetaFromRedis(state.StateLogicalKey()); ok && meta.CycleMinutes > 0 && meta.CycleMinutes != state.CycleMinutes {
+		// 同步周期：若 Redis meta 中的周期与本地不同，更新本地（用于未来轮次计算）。
+		// 走 5s 本地缓存：本检查每 tick 每活动跑一次，meta 本身只在配置变更时变化。
+		if meta, ok := h.getPeriodicMetaCached(state.StateLogicalKey()); ok && meta.CycleMinutes > 0 && meta.CycleMinutes != state.CycleMinutes {
 			state.CycleMinutes = meta.CycleMinutes
 		}
 
@@ -282,13 +322,15 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 		h.setSettledTTLForRound(svc, state, currentRound)
 		cleanDelay := time.Duration(cycleDurationMs(state.CycleMinutes)) * time.Millisecond
 		svcToClean := svc
-		var timer *time.Timer
-		timer = time.AfterFunc(cleanDelay, func() {
-			h.untrackTimer(timer)
+		// 用 atomic.Pointer 传递自引用：回调 goroutine 可能在 AfterFunc 返回（完成赋值）前
+		// 就开始执行，直接闭包捕获 timer 变量是数据竞争（与 handler_timer_test 同一模式）。
+		var timer atomic.Pointer[time.Timer]
+		timer.Store(time.AfterFunc(cleanDelay, func() {
+			h.untrackTimer(timer.Load())
 			zaplog.LoggerSugar.Infof("rank periodic: cleanup live data logicalKey=%s round=%d", logicalKey, currentRound)
 			svcToClean.CleanupLiveData()
-		})
-		h.trackTimer(timer)
+		}))
+		h.trackTimer(timer.Load())
 	}
 
 	if state.isActivityFinished(now) {

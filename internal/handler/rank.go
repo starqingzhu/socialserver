@@ -60,20 +60,22 @@ func registerRank(d *dispatchproto.Dispatcher) error {
 
 func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SUpsertScoreRequest, resp *pb.PBS2SUpsertScoreResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SUpsertScore req bizType=%s actId=%d userId=%d totalScore=%d ts=%d round=%d",
+	// 玩家上报是全场最高频的接口：req/resp 日志降为 Debug（DevelopMode 下仍可见），
+	// 并避免 resp.String() 整条 proto 序列化。排障时可临时调高日志级别。
+	zaplog.LoggerSugar.Debugf("[rank] S2SUpsertScore req bizType=%s actId=%d userId=%d totalScore=%d ts=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.TotalScore, req.Timestamp, req.Round)
 	defer func() {
 		if retErr != nil {
 			zaplog.LoggerSugar.Warnf("[rank] S2SUpsertScore resp bizType=%s actId=%d userId=%d round=%d err=%v",
 				req.BizType, req.ActId, req.UserId, req.Round, retErr)
-		} else {
-			var myRank int64
-			if resp.MyRank != nil {
-				myRank = resp.MyRank.Rank
-			}
-			zaplog.LoggerSugar.Infof("[rank] S2SUpsertScore resp bizType=%s actId=%d userId=%d rank=%d round=%d msgCode=%v",
-				req.BizType, req.ActId, req.UserId, myRank, resp.CurrentRound, resp.MsgCode)
+			return
 		}
+		var myRank int64
+		if resp.MyRank != nil {
+			myRank = resp.MyRank.Rank
+		}
+		zaplog.LoggerSugar.Debugf("[rank] S2SUpsertScore resp bizType=%s actId=%d userId=%d rank=%d round=%d msgCode=%v",
+			req.BizType, req.ActId, req.UserId, myRank, resp.CurrentRound, resp.MsgCode)
 	}()
 
 	bizType := rankservice.BizType(req.BizType)
@@ -120,20 +122,20 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 	resp.MsgCode = commonMsg.MsgCode_CODE_OK
 	resp.MyRank = snapshotToProto(snapshot)
 	resp.CurrentRound = currentRound
-	zaplog.LoggerSugar.Infof("[rank] S2SUpsertScore updated score for userId=%d resp:%s", req.UserId, resp.String())
 	return nil
 }
 
 func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetRankListRequest, resp *pb.PBS2SGetRankListResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetRankList req bizType=%s actId=%d userId=%d start=%d end=%d round=%d",
+	// 玩家高频查询：日志级别同 handleUpsertScore。
+	zaplog.LoggerSugar.Debugf("[rank] S2SGetRankList req bizType=%s actId=%d userId=%d start=%d end=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Start, req.End, req.Round)
 	defer func() {
 		if retErr != nil {
 			zaplog.LoggerSugar.Warnf("[rank] S2SGetRankList resp bizType=%s actId=%d userId=%d round=%d err=%v",
 				req.BizType, req.ActId, req.UserId, req.Round, retErr)
 		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SGetRankList resp bizType=%s actId=%d userId=%d round=%d memberCount=%d currentRound=%d",
+			zaplog.LoggerSugar.Debugf("[rank] S2SGetRankList resp bizType=%s actId=%d userId=%d round=%d memberCount=%d currentRound=%d",
 				req.BizType, req.ActId, req.UserId, req.Round, len(resp.Members), resp.CurrentRound)
 		}
 	}()
@@ -198,7 +200,7 @@ func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 
 func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetMemberRankRequest, resp *pb.PBS2SGetMemberRankResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetMemberRank req bizType=%s actId=%d userId=%d round=%d",
+	zaplog.LoggerSugar.Debugf("[rank] S2SGetMemberRank req bizType=%s actId=%d userId=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Round)
 	defer func() {
 		if retErr != nil {
@@ -210,7 +212,7 @@ func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS
 				memberRank = resp.Snapshot.Rank
 				score = resp.Snapshot.Score
 			}
-			zaplog.LoggerSugar.Infof("[rank] S2SGetMemberRank resp userId=%d bizType=%s actId=%d round=%d rank=%d score=%d settleStage=%d",
+			zaplog.LoggerSugar.Debugf("[rank] S2SGetMemberRank resp userId=%d bizType=%s actId=%d round=%d rank=%d score=%d settleStage=%d",
 				req.UserId, req.BizType, req.ActId, req.Round, memberRank, score, resp.SettleStage)
 		}
 	}()

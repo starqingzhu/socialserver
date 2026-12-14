@@ -266,7 +266,7 @@ func TestEnsureGroupInstanceSkipsGetInstanceWithinVerifyInterval(t *testing.T) {
 
 	svc.markInstanceVerified(instanceID, now)
 
-	if err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now+1000); err != nil {
+	if _, err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now+1000); err != nil {
 		t.Fatalf("ensureGroupInstance: %v", err)
 	}
 	if fake.getInstanceCalls != 0 {
@@ -283,7 +283,7 @@ func TestEnsureGroupInstanceReVerifiesAfterIntervalExpires(t *testing.T) {
 
 	svc.markInstanceVerified(instanceID, now-instanceVerifyInterval-1)
 
-	if err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now); err != nil {
+	if _, err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now); err != nil {
 		t.Fatalf("ensureGroupInstance: %v", err)
 	}
 	if fake.getInstanceCalls != 1 {
@@ -299,7 +299,7 @@ func TestEnsureGroupInstanceCreatesAndMarksVerifiedWhenMissing(t *testing.T) {
 	instanceID := "inst-verify-3"
 	now := time.Now().UnixMilli()
 
-	if err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now); err != nil {
+	if _, err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now); err != nil {
 		t.Fatalf("ensureGroupInstance: %v", err)
 	}
 	if fake.openInstanceCalls != 1 {
@@ -315,7 +315,7 @@ func TestEnsureGroupInstanceCreatesAndMarksVerifiedWhenMissing(t *testing.T) {
 
 	// 第二次调用应命中正向缓存，不再重新调用 GetInstance/OpenInstance
 	// （调用计数应停留在第一次调用时的值，不再增长）。
-	if err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now+1); err != nil {
+	if _, err := svc.ensureGroupInstance(context.Background(), instanceID, 1, now+1); err != nil {
 		t.Fatalf("ensureGroupInstance (second call): %v", err)
 	}
 	if fake.getInstanceCalls != 1 || fake.openInstanceCalls != 1 {
