@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"common/config"
@@ -12,6 +13,7 @@ import (
 	cetcd "common/etcd"
 	"common/gameid"
 	mongoTask "common/task/mongo"
+	"golib/etcd"
 	"golib/gpool"
 	gohttp "golib/http"
 	mongodbmodule "golib/mongodb"
@@ -33,6 +35,8 @@ import (
 type Server struct {
 	GitCommitSha1 string
 	CompileDate   string
+
+	devopsStop func() // 停止 .devops.yaml 热加载监控
 }
 
 func (s *Server) Name() string {
@@ -59,66 +63,162 @@ func (s *Server) LoadConfig() {
 	config.Default.RpcCfg = cfg.RpcCfg
 	config.Default.LogCfg = cfg.LogCfg
 	config.Default.PprofCfg = cfg.PprofCfg
+	config.Default.EtcdCfg = buildEtcdConfig(cfg)
 
-	if len(cfg.Etcd) > 0 {
-		etcdCfg := cfg.Etcd[0]
-		config.Default.EtcdCfg.EndPoints = []string{etcdCfg.Host}
-		config.Default.EtcdCfg.Username = etcdCfg.Username
-		config.Default.EtcdCfg.Password = etcdCfg.Password
-	}
-
-	if err := s.loadRedisConfig(cfg); err != nil {
+	redisCfg, err := buildRedisConfig(cfg)
+	if err != nil {
 		zaplog.LoggerSugar.Fatalf("LoadConfig: load redis config failed: %v", err)
 		return
 	}
+	config.Default.RedisCfg = redisCfg
+	zaplog.LoggerSugar.Infof("LoadConfig: loaded redis addresses %v", redisCfg.RedisAddrs)
 
 	s.loadMongoConfig(cfg)
 
 	zaplog.LoggerSugar.Infof("LoadConfig: configuration loaded successfully")
 }
 
-func (s *Server) loadRedisConfig(cfg *yamlcfg.YamlCfg) error {
+// buildEtcdConfig 由 yaml 配置构建 etcd 配置（启动加载与热加载比较共用）
+func buildEtcdConfig(cfg *yamlcfg.YamlCfg) etcd.EtcdConfig {
+	var ec etcd.EtcdConfig
+	if len(cfg.Etcd) > 0 {
+		etcdCfg := cfg.Etcd[0]
+		ec.EndPoints = []string{etcdCfg.Host}
+		ec.Username = etcdCfg.Username
+		ec.Password = etcdCfg.Password
+	}
+	return ec
+}
+
+// buildRedisConfig 由 yaml 配置构建 redis 配置（启动加载与热加载比较共用）。
+// 连接池显式调大：yamlcfg 默认值 PoolSize=10 对"每秒 tick × N 服务 + 全游戏玩家
+// 写入/查询"的并发模型偏小，池满后 4s PoolTimeout 会直接表现为请求超时。
+// MaxActive=0 表示不额外设上限（go-redis 以 PoolSize 为准）。
+func buildRedisConfig(cfg *yamlcfg.YamlCfg) (redis.RedisConfig, error) {
+	var rc redis.RedisConfig
 	if cfg == nil {
-		return fmt.Errorf("cfg is nil")
+		return rc, fmt.Errorf("cfg is nil")
 	}
 	if len(cfg.Redis) == 0 {
-		return fmt.Errorf("redis config is empty")
+		return rc, fmt.Errorf("redis config is empty")
 	}
 
-	config.Default.RedisCfg.RedisAddrs = config.Default.RedisCfg.RedisAddrs[:0]
 	first := true
 	for i, redisTmp := range cfg.Redis {
 		if redisTmp.Host == "" {
-			zaplog.LoggerSugar.Warnf("loadRedisConfig: redis[%d] host is empty, skipping", i)
+			zaplog.LoggerSugar.Warnf("buildRedisConfig: redis[%d] host is empty, skipping", i)
 			continue
 		}
 		redisHost := redisTmp.Host
 		if redisTmp.Port > 0 {
 			redisHost = fmt.Sprintf("%s:%d", redisTmp.Host, redisTmp.Port)
 		}
-		config.Default.RedisCfg.RedisAddrs = append(config.Default.RedisCfg.RedisAddrs, redisHost)
+		rc.RedisAddrs = append(rc.RedisAddrs, redisHost)
 		if first {
-			config.Default.RedisCfg.RedisPasswd = redisTmp.Password
-			config.Default.RedisCfg.RedisDBIndex = redisTmp.Index
+			rc.RedisPasswd = redisTmp.Password
+			rc.RedisDBIndex = redisTmp.Index
 			first = false
 		}
 	}
-	if len(config.Default.RedisCfg.RedisAddrs) == 0 {
-		return fmt.Errorf("no valid redis address after parsing")
+	if len(rc.RedisAddrs) == 0 {
+		return rc, fmt.Errorf("no valid redis address after parsing")
 	}
-	// 连接池显式调大：yamlcfg 默认值 PoolSize=10 对"每秒 tick × N 服务 + 全游戏玩家
-	// 写入/查询"的并发模型偏小，池满后 4s PoolTimeout 会直接表现为请求超时。
-	// MaxActive=0 表示不额外设上限（go-redis 以 PoolSize 为准）。
-	config.Default.RedisCfg.RedisMaxIdle = 20
-	config.Default.RedisCfg.RedisMaxActive = 0
-	config.Default.RedisCfg.RedisPoolSize = 100
-	zaplog.LoggerSugar.Infof("loadRedisConfig: loaded redis addresses %v", config.Default.RedisCfg.RedisAddrs)
-	return nil
+	rc.RedisMaxIdle = 20
+	rc.RedisMaxActive = 0
+	rc.RedisPoolSize = 100
+	return rc, nil
 }
 
 func (s *Server) loadMongoConfig(cfg *yamlcfg.YamlCfg) {
 	config.Default.MongoCfg = cfg.MongoCfg
 	zaplog.LoggerSugar.Infof("loadMongoConfig: database=%s", config.Default.MongoCfg.Database)
+}
+
+// startDevopsWatcher 监控 bin/.devops.yaml，变更后热加载动态配置项。
+func (s *Server) startDevopsWatcher() {
+	stop, err := yamlcfg.WatchYamlCfg(s.applyHotReloadConfig)
+	if err != nil {
+		zaplog.LoggerSugar.Warnf("startDevopsWatcher: %v", err)
+		return
+	}
+	s.devopsStop = stop
+}
+
+// applyHotReloadConfig 应用 .devops.yaml 中允许热生效的字段。
+// 只赋值运行时可生效的部分：rpc.server/client、logCfg.developMode、compression、
+// sdk 等在启动时固化（rpc 客户端超时随连接建立固化、压缩/加密中间件启动时按
+// Enabled 决定是否挂载、SDK 公钥目录启动时加载），
+// 保持 config.Default 与"当前实际生效的配置"一致，不做整块结构体赋值。
+// 连接/绑定类字段（game/cluster/module/configDir/lbs/redis/etcd/mongodb/http/metricsCfg/pprof）
+// 修改后仅告警提示需重启，见 warnStaticFieldsIfChanged。
+func (s *Server) applyHotReloadConfig(cfg *yamlcfg.YamlCfg) {
+	config.Default.LogCfg.LogLevel = cfg.LogCfg.LogLevel
+	config.Default.PlayerCfg = cfg.PlayerCfg
+	config.Default.OrderCfg = cfg.OrderCfg
+	config.Default.SwitchCfg = cfg.SwitchCfg
+	config.Default.VersionCfg = cfg.VersionCfg
+	zaplog.UpdateAllNamedLogLevels(cfg.LogCfg.LogLevel)
+
+	zaplog.LoggerSugar.Infof("applyHotReloadConfig: 热生效 logCfg.logLevel(%s)/playerCfg/orderCfg/switchCfg/versionCfg",
+		cfg.LogCfg.LogLevel)
+	s.warnStaticFieldsIfChanged(cfg)
+}
+
+// warnStaticFieldsIfChanged 对比新配置与当前生效配置，启动时固化的字段被修改时告警提示需重启。
+// 包括：连接/绑定类字段，以及热加载字段中启动时固化的子字段（rpc.server/client、logCfg.developMode、crypto、compression、sdk）。
+func (s *Server) warnStaticFieldsIfChanged(cfg *yamlcfg.YamlCfg) {
+	var changed []string
+	if cfg.Game != config.Default.Game {
+		changed = append(changed, "game")
+	}
+	if cfg.Cluster != config.Default.Cluster {
+		changed = append(changed, "cluster")
+	}
+	if cfg.Module != config.Default.ModuleName {
+		changed = append(changed, "module")
+	}
+	if cfg.ConfigDir != config.Default.ConfigDir {
+		changed = append(changed, "configDir")
+	}
+	if !reflect.DeepEqual(cfg.LbsCfg, config.Default.LbsCfg) {
+		changed = append(changed, "lbs")
+	}
+	if !reflect.DeepEqual(cfg.HttpCfg, config.Default.HttpCfg) {
+		changed = append(changed, "http")
+	}
+	if !reflect.DeepEqual(cfg.PprofCfg, config.Default.PprofCfg) {
+		changed = append(changed, "pprof")
+	}
+	if redisCfg, err := buildRedisConfig(cfg); err == nil && !reflect.DeepEqual(redisCfg, config.Default.RedisCfg) {
+		changed = append(changed, "redis")
+	}
+	if etcdCfg := buildEtcdConfig(cfg); !reflect.DeepEqual(etcdCfg, config.Default.EtcdCfg) {
+		changed = append(changed, "etcd")
+	}
+	if !reflect.DeepEqual(cfg.CryptoCfg, config.Default.CryptoCfg) {
+		changed = append(changed, "crypto")
+	}
+	if !reflect.DeepEqual(cfg.CompressionCfg, config.Default.CompressionCfg) {
+		changed = append(changed, "compression")
+	}
+	if !reflect.DeepEqual(cfg.MongoCfg, config.Default.MongoCfg) {
+		changed = append(changed, "mongodb")
+	}
+	if !reflect.DeepEqual(cfg.RpcCfg.Server, config.Default.RpcCfg.Server) {
+		changed = append(changed, "rpc.server")
+	}
+	if !reflect.DeepEqual(cfg.RpcCfg.Client, config.Default.RpcCfg.Client) {
+		changed = append(changed, "rpc.client")
+	}
+	if !reflect.DeepEqual(cfg.SDKCfg, config.Default.SDKCfg) {
+		changed = append(changed, "sdk")
+	}
+	if cfg.LogCfg.DevelopMode != config.Default.LogCfg.DevelopMode {
+		changed = append(changed, "logCfg.developMode")
+	}
+	if len(changed) > 0 {
+		zaplog.LoggerSugar.Warnf("applyHotReloadConfig: 以下字段已修改但需重启进程才能生效: %v", changed)
+	}
 }
 
 func (s *Server) OnInit() {
@@ -134,6 +234,9 @@ func (s *Server) OnInit() {
 	if err := configmgr.Global.StartWatch(); err != nil {
 		zaplog.LoggerSugar.Warnf("OnInit: start config watcher failed: %v", err)
 	}
+
+	// watch bin/.devops.yaml，热加载动态配置项
+	s.startDevopsWatcher()
 
 	// redis初始化
 	redis.InitMainRedis(&config.Default.RedisCfg)
@@ -234,6 +337,12 @@ func (s *Server) OnClose() {
 	configmgr.StopAllGameWatches()
 	if configmgr.IsWatching() {
 		configmgr.StopWatch()
+	}
+
+	// 停止 .devops.yaml 热加载监控
+	if s.devopsStop != nil {
+		s.devopsStop()
+		s.devopsStop = nil
 	}
 
 	if manager := rankservice.GetGlobalManager(); manager != nil {
