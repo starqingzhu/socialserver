@@ -32,6 +32,9 @@ const (
 	CmdS2SGMGetRankInstanceList = "rank.gm.instanceList"     // GM：查排行榜实例列表
 	CmdS2SGMGetInstanceRankList = "rank.gm.instanceRankList" // GM：查实例内排名
 
+	// === GM 数据清理接口 ===
+	CmdS2SDeletePlayerRankData = "rank.gm.deletePlayerRankData" // GM：删除玩家排行榜数据
+
 	// === S2S 完成通知 ===
 	CmdS2SCompleted = "s2s.completed" // S2S 完成通知
 )

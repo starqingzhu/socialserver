@@ -8,8 +8,10 @@ import (
 	"common/configmgr"
 	cfgtypes "common/configmgr/types"
 	"common/rank"
+	rediskeys "common/redis"
 	libdispatch "golib/dispatch"
 	dispatchproto "golib/dispatch/proto"
+	goredis "golib/redis"
 	"golib/zaplog"
 	commonMsg "pbcommon/gen/common/msg"
 	pb "pbcommon/gen/ss/msg"
@@ -41,6 +43,7 @@ func registerRank(d *dispatchproto.Dispatcher) error {
 		dispatchproto.Register(d, dispatch.CmdS2SGMGetGroupRankList, handleGMGetGroupRankList),
 		dispatchproto.Register(d, dispatch.CmdS2SGMGetRankInstanceList, handleGMGetRankInstanceList),
 		dispatchproto.Register(d, dispatch.CmdS2SGMGetInstanceRankList, handleGMGetInstanceRankList),
+		dispatchproto.Register(d, dispatch.CmdS2SDeletePlayerRankData, handleDeletePlayerRankData),
 	}
 	for _, err := range cmds {
 		if err != nil {
@@ -902,4 +905,49 @@ func effectiveGameEndTime(gameEndTime, closeTime int64) int64 {
 		return closeTime
 	}
 	return gameEndTime
+}
+
+func handleDeletePlayerRankData(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SDeletePlayerRankDataRequest, resp *pb.PBS2SDeletePlayerRankDataResponse) (retErr error) {
+	userId := req.UserId
+	zaplog.LoggerSugar.Infof("[rank][gm] S2SDeletePlayerRankData req userId=%d", userId)
+	defer func() {
+		if retErr != nil {
+			zaplog.LoggerSugar.Warnf("[rank][gm] S2SDeletePlayerRankData resp userId=%d err=%v", userId, retErr)
+		} else {
+			zaplog.LoggerSugar.Infof("[rank][gm] S2SDeletePlayerRankData resp userId=%d deletedCount=%d", userId, resp.DeletedCount)
+		}
+	}()
+
+	manager := rankservice.GetGlobalManager()
+	if manager == nil {
+		return status.Error(codes.Internal, "rank manager not initialized")
+	}
+
+	entries := manager.GetMemberEntries(userId)
+	deletedCount := int32(0)
+	for _, entry := range entries {
+		svc := manager.GetEngineService(entry.BizType, entry.ActID)
+		if svc == nil {
+			zaplog.LoggerSugar.Warnf("DeletePlayerRankData: engine service not found, userId=%d, bizType=%s, actID=%d",
+				userId, entry.BizType, entry.ActID)
+			continue
+		}
+		if err := svc.RemoveMember(userId); err != nil {
+			zaplog.LoggerSugar.Errorf("DeletePlayerRankData: remove member failed, userId=%d, bizType=%s, actID=%d, err=%v",
+				userId, entry.BizType, entry.ActID, err)
+			continue
+		}
+		deletedCount++
+	}
+
+	// 清理成员索引
+	redisKey := rediskeys.GetRankMemberIndexKey(userId)
+	if _, err := goredis.GetRedisCli().Del(redisKey); err != nil {
+		zaplog.LoggerSugar.Warnf("DeletePlayerRankData: del member_index key failed, userId=%d, key=%s, err=%v",
+			userId, redisKey, err)
+	}
+
+	resp.MsgCode = commonMsg.MsgCode_CODE_OK
+	resp.DeletedCount = deletedCount
+	return nil
 }
