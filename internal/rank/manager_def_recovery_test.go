@@ -138,7 +138,7 @@ func TestUpsertScoreSurvivesExpiredDef(t *testing.T) {
 	}
 
 	// 先正常写一次，确保分组/实例都已就绪，随后的问题只可能来自定义。
-	if err := svc.UpsertScore(ctx, 1001, 10, now, nil); err != nil {
+	if _, err := svc.UpsertScore(ctx, 1001, 10, now, nil); err != nil {
 		t.Fatalf("定义未过期时的 UpsertScore 就失败了: %v", err)
 	}
 
@@ -148,7 +148,7 @@ func TestUpsertScoreSurvivesExpiredDef(t *testing.T) {
 		t.Fatalf("前置失败：%s 未被删除", defKey)
 	}
 
-	if err := svc.UpsertScore(ctx, 1002, 20, now+1, nil); err != nil {
+	if _, err := svc.UpsertScore(ctx, 1002, 20, now+1, nil); err != nil {
 		t.Fatalf("rank:def 到期后 UpsertScore 失败: %v ⇒ 每个玩家的每次得分写入都会失败（缺陷 1）", err)
 	}
 	if !mr.Exists(defKey) {

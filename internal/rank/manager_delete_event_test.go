@@ -52,7 +52,7 @@ func TestHandleDeleteEventCleansMemberIndex(t *testing.T) {
 	}
 
 	const userID = int64(70001)
-	if err := svc.UpsertScore(context.Background(), userID, 100, now, nil); err != nil {
+	if _, err := svc.UpsertScore(context.Background(), userID, 100, now, nil); err != nil {
 		t.Fatalf("UpsertScore: %v", err)
 	}
 	if entries := m.memberIndex.Lookup(1, userID); len(entries) == 0 {

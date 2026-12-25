@@ -47,6 +47,7 @@ type storeMongo interface {
 
 	DeleteAllByBizId(bizId string) error
 	QueueDeleteDocIDs(bizId string, coll string, docIDs []string)
+	QueueDeleteRobotDocs(bizId string, groupID int32, docIDs []string)
 }
 
 // Store 封装排行榜业务层的缓存和持久化操作。
@@ -155,8 +156,15 @@ func (st *Store) SaveGroup(group *Group) error {
 	}
 	data, _ := json.Marshal(group)
 	key := rediskeys.GetRankGroupsKey(st.bizId)
-	st.rdb.HSet(key, strconv.FormatInt(int64(group.GroupID), 10), string(data))
-	st.expireKey(key)
+	// HSet + EXPIRE 合并进一次 pipeline，省一次独立往返；第 02 条不变量不变
+	//（EXPIRE 仍紧跟写命令之后，顺序不能反）。
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HSet(ctx, key, strconv.FormatInt(int64(group.GroupID), 10), string(data))
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: save group bizId=%s group=%d: %v", st.bizId, group.GroupID, err)
+	}
 
 	if st.hasMongo() {
 		st.dao.SaveGroup(st.bizId, group)
@@ -244,22 +252,28 @@ func (st *Store) IncrRealCount(group *Group) (int32, error) {
 		group.RealCount++
 		return group.RealCount, nil
 	}
-	// HIncrBy 会在 meta 不存在时创建它，所以 meta 的 TTL 也要在这里补。
-	st.expireKey(metaKey)
 
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
 	// 防御：Redis 被清理后 HIncrBy 会从 1 重新计数，必须以内存/分组中的真实值为基准修正，
 	// 防止 group.RealCount 被覆盖为错误值后写入 MongoDB，进而导致机器人重复生成。
 	if int32(newCount) <= group.RealCount {
 		corrected := group.RealCount + 1
-		st.rdb.HSet(metaKey, fmt.Sprintf("realCount_%d", group.GroupID), strconv.FormatInt(int64(corrected), 10))
+		pipe.HSet(ctx, metaKey, fmt.Sprintf("realCount_%d", group.GroupID), strconv.FormatInt(int64(corrected), 10))
 		group.RealCount = corrected
 	} else {
 		group.RealCount = int32(newCount)
 	}
 
 	data, _ := json.Marshal(group)
-	st.rdb.HSet(key, field, string(data))
-	st.expireKey(key)
+	pipe.HSet(ctx, key, field, string(data))
+	// HIncrBy 会在 meta 不存在时创建它，meta/groups 两个 key 的 TTL 在这里一并补上
+	//（第 02 条：不允许永久 key）。
+	pipe.Expire(ctx, metaKey, st.writeTTL())
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: incr real count bizId=%s group=%d: %v", st.bizId, group.GroupID, err)
+	}
 	if st.hasMongo() {
 		st.dao.SaveGroup(st.bizId, group)
 	}
@@ -343,17 +357,19 @@ func (st *Store) SaveActivityTimes(openTime, closeTime, gameEndTime int64) {
 		return
 	}
 	key := rediskeys.GetRankMetaKey(st.bizId)
-	st.rdb.HSet(key, "openTime", strconv.FormatInt(openTime, 10))
-	st.rdb.HSet(key, "closeTime", strconv.FormatInt(closeTime, 10))
-	st.rdb.HSet(key, "gameEndTime", strconv.FormatInt(gameEndTime, 10))
-
+	activityEnd := settleAtOf(closeTime, gameEndTime)
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HSet(ctx, key, "openTime", strconv.FormatInt(openTime, 10))
+	pipe.HSet(ctx, key, "closeTime", strconv.FormatInt(closeTime, 10))
+	pipe.HSet(ctx, key, "gameEndTime", strconv.FormatInt(gameEndTime, 10))
 	// 第 02 条：meta key 是活跃期数据，必须带 TTL。用本函数收到的活动时间而不是 writeTTL()，
 	// 是为了让 TTL 的来源与刚写进去的三个字段同源，不依赖 activityEnd 原子副本是否已刷新。
 	// 绝对时刻语义（activityEnd + SettledCacheTTL）⇒ 只需在这里设一次，tick 热路径不刷新；
 	// 重复调用是幂等的（设到同一个绝对时刻不改变剩余时间）。
-	activityEnd := settleAtOf(closeTime, gameEndTime)
-	if _, err := st.rdb.Expire(key, ttlFor(activityEnd)); err != nil {
-		zaplog.LoggerSugar.Warnf("rank engine: saveActivityTimes expire bizId=%s: %v", st.bizId, err)
+	pipe.Expire(ctx, key, ttlFor(activityEnd))
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: saveActivityTimes bizId=%s: %v", st.bizId, err)
 	}
 
 	st.registerActive(closeTime, gameEndTime)
@@ -519,8 +535,14 @@ func (st *Store) SetMember(userID int64, groupID int32) error {
 		return nil
 	}
 	key := rediskeys.GetRankMembersKey(st.bizId)
-	st.rdb.HSet(key, strconv.FormatInt(userID, 10), strconv.FormatInt(int64(groupID), 10))
-	st.expireKey(key)
+	// HSet + EXPIRE 合并进一次 pipeline（玩家入榜热路径，每次省 1 次往返）。
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HSet(ctx, key, strconv.FormatInt(userID, 10), strconv.FormatInt(int64(groupID), 10))
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: set member bizId=%s user=%d: %v", st.bizId, userID, err)
+	}
 
 	if st.hasMongo() {
 		st.dao.SaveMember(st.bizId, userID, groupID)
@@ -613,17 +635,31 @@ func (st *Store) DeleteMemberFromMembers(userID int64) error {
 		return nil
 	}
 	uidStr := strconv.FormatInt(userID, 10)
-	st.rdb.HDel(rediskeys.GetRankMembersKey(st.bizId), uidStr)
-	st.rdb.HDel(rediskeys.GetRankClaimsKey(st.bizId), uidStr)
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HDel(ctx, rediskeys.GetRankMembersKey(st.bizId), uidStr)
+	pipe.HDel(ctx, rediskeys.GetRankClaimsKey(st.bizId), uidStr)
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: delete member from members bizId=%s user=%d: %v", st.bizId, userID, err)
+	}
 	return nil
 }
 
-// DeleteMemberFromMb 从指定实例的 rank:mb 中删除指定用户。
+// DeleteMemberFromMb 从指定实例的 rank:mb（HASH）与 rank:z（有序索引）中删除指定用户。
+// 两个 key 必须同步删：只删 HASH 不删 ZSET 会让索引持有幽灵成员，名次计算出错
+// （ensureZIdx 的基数校验会在下次访问时发现不一致并重建，但窗口期内读结果是错的）。
 func (st *Store) DeleteMemberFromMb(instanceID string, userID int64) error {
 	if !st.available() {
 		return nil
 	}
-	st.rdb.HDel(rediskeys.GetRankMbKey(instanceID), strconv.FormatInt(userID, 10))
+	uidStr := strconv.FormatInt(userID, 10)
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HDel(ctx, rediskeys.GetRankMbKey(instanceID), uidStr)
+	pipe.ZRem(ctx, rediskeys.GetRankZIdxKey(instanceID), uidStr)
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: delete member from mb instanceID=%s user=%d: %v", instanceID, userID, err)
+	}
 	return nil
 }
 
@@ -711,8 +747,14 @@ func (st *Store) SaveUsedInfoIDs(groupID int32, ids map[int64]struct{}) error {
 	for id := range ids {
 		members = append(members, strconv.FormatInt(int64(id), 10))
 	}
-	st.rdb.SAdd(rediskeys.GetRankRobotInfosKey(st.bizId, groupID), members...)
-	st.expireKey(rediskeys.GetRankRobotInfosKey(st.bizId, groupID))
+	key := rediskeys.GetRankRobotInfosKey(st.bizId, groupID)
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.SAdd(ctx, key, members...)
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: save used info ids bizId=%s group=%d: %v", st.bizId, groupID, err)
+	}
 	return nil
 }
 
@@ -853,14 +895,15 @@ func (st *Store) queueDeleteAllDocIDs(groups []*Group) {
 			fmt.Sprintf("%s:%d", bizId, gid),
 		})
 
-		// rank_robot：从 Redis 读取该 group 的所有机器人 memberID
+		// rank_robot：从 Redis 读取该 group 的所有机器人 memberID。
+		// 删除走 QueueDeleteRobotDocs（hash 与 SaveRobots 批量写一致），保证删除排在写之后。
 		robotRaw, err := st.rdb.HGetAll(rediskeys.GetRankRobotsKey(bizId, gid))
 		if err == nil {
 			robotIDs := make([]string, 0, len(robotRaw))
 			for memberIDStr := range robotRaw {
 				robotIDs = append(robotIDs, fmt.Sprintf("%s:%d:%s", bizId, gid, memberIDStr))
 			}
-			st.dao.QueueDeleteDocIDs(bizId, commonrank.CT_RANK_ROBOT, robotIDs)
+			st.dao.QueueDeleteRobotDocs(bizId, gid, robotIDs)
 		}
 	}
 
@@ -1012,15 +1055,152 @@ func (st *Store) TryLockRobotTick(nowMs int64) bool {
 	return locked
 }
 
+// assignGroupScript 把新成员的整个分组分配压缩为**一次 Redis 原子脚本**（P1 高档）：
+// 成员查重 → 找未满 open 组（取 groupID 最小者，无则新建，含 nextGroupID 重计修正）→
+// HIncrBy 真实人数（含重计修正，与原 IncrRealCount 同逻辑）→ 回写分组 JSON（人满置 full）→
+// 成员映射 → 三个 key 的写路径 TTL。多节点并发安全由 Redis 单线程执行保证；
+// meta 计数器 realCount_{gid} 是人数权威，分组 JSON 的 realCount 以它为准。
+//
+//	KEYS[1]: rank:svc:{bizId}:groups   KEYS[2]: rank:svc:{bizId}:meta   KEYS[3]: rank:svc:{bizId}:members
+//	ARGV[1]: userID  ARGV[2]: capacity(RankPeopleNum)  ARGV[3]: rankCode  ARGV[4]: bizId
+//	ARGV[5]: ttlMillis（写路径 TTL，毫秒）
+//
+// 返回 {groupID, isNew(0/1), groupJSON, flags}：isNew=0 表示用户已在组里（groupJSON 为空串）；
+// flags bit0=分组由本次脚本新建，bit1=分组本次由 open 转为 full（供 Go 侧决定是否补写 Mongo）。
+const assignGroupScript = `
+local userID = ARGV[1]
+local cap = tonumber(ARGV[2])
+local ttlMs = tonumber(ARGV[5])
+
+local gid = redis.call('HGET', KEYS[3], userID)
+if gid then
+    return {gid, 0, '', 0}
+end
+
+local groups = redis.call('HGETALL', KEYS[1])
+local byID = {}
+local candidate = nil
+for i = 1, #groups, 2 do
+    local gidN = tonumber(groups[i])
+    local ok, g = pcall(cjson.decode, groups[i + 1])
+    if ok and g and gidN then
+        byID[gidN] = g
+        if g.state == 'open' and (g.realCount + g.robotCount) < cap then
+            if candidate == nil or gidN < candidate then
+                candidate = gidN
+            end
+        end
+    end
+end
+
+local created = 0
+if candidate == nil then
+    created = 1
+    local newID = redis.call('HINCRBY', KEYS[2], 'nextGroupID', 1)
+    local maxID = 0
+    for k, _ in pairs(byID) do
+        if k > maxID then maxID = k end
+    end
+    -- 防御：Redis 被清理后计数器从 1 重计，与现有最大组号比对修正
+    if newID <= maxID then
+        newID = maxID + 1
+        redis.call('HSET', KEYS[2], 'nextGroupID', tostring(newID))
+    end
+    local ng = {
+        groupId = newID,
+        instanceId = ARGV[3] .. ':' .. ARGV[4] .. ':group_' .. newID,
+        realCount = 0,
+        robotCount = 0,
+        state = 'open'
+    }
+    redis.call('HSET', KEYS[1], tostring(newID), cjson.encode(ng))
+    byID[newID] = ng
+    candidate = newID
+end
+
+local g = byID[candidate]
+local real = redis.call('HINCRBY', KEYS[2], 'realCount_' .. candidate, 1)
+-- 防御：计数器重计时以分组 JSON 为准修正（与原 IncrRealCount 同逻辑），
+-- 防止 group.RealCount 被覆盖为错误值后写入 MongoDB，进而导致机器人重复生成。
+if real <= g.realCount then
+    real = g.realCount + 1
+    redis.call('HSET', KEYS[2], 'realCount_' .. candidate, tostring(real))
+end
+g.realCount = real
+local becameFull = 0
+if g.realCount + g.robotCount >= cap then
+    g.state = 'full'
+    becameFull = 1
+end
+redis.call('HSET', KEYS[1], tostring(candidate), cjson.encode(g))
+redis.call('HSET', KEYS[3], userID, tostring(candidate))
+
+-- 第 02 条不变量：三个 key 都是活跃期数据，必须带 TTL；PEXPIRE 紧跟写命令之后。
+redis.call('PEXPIRE', KEYS[1], ttlMs)
+redis.call('PEXPIRE', KEYS[2], ttlMs)
+redis.call('PEXPIRE', KEYS[3], ttlMs)
+
+return {tostring(candidate), 1, cjson.encode(g), created + becameFull * 2}
+`
+
+// AssignGroup 在 Redis 中**原子**完成新成员的分组分配（assignGroupScript，单次往返）。
+// 返回 (groupID, isNew, 分配后的分组 JSON, flags)：isNew=false 表示用户已入组（返回其现组）；
+// flags bit0=分组为本次新建、bit1=分组本次转为 full——Mongo 持久化按原写路径的触发条件补写
+// （新建/转 full 时写 group 文档，新成员写 member 文档；其余情况不写，与原 SaveGroup 频率一致）。
+func (st *Store) AssignGroup(rankCode string, userID int64, capacity int32) (groupID int32, isNew bool, groupJSON string, flags int, err error) {
+	if !st.available() {
+		return 0, false, "", 0, fmt.Errorf("store not available")
+	}
+	ttlMs := int64(st.writeTTL() / time.Millisecond)
+	if ttlMs <= 0 {
+		ttlMs = 1
+	}
+	result, err := st.rdb.EvalCached("", assignGroupScript, []string{
+		rediskeys.GetRankGroupsKey(st.bizId),
+		rediskeys.GetRankMetaKey(st.bizId),
+		rediskeys.GetRankMembersKey(st.bizId),
+	}, strconv.FormatInt(userID, 10),
+		strconv.FormatInt(int64(capacity), 10),
+		rankCode, st.bizId,
+		strconv.FormatInt(ttlMs, 10))
+	if err != nil {
+		return 0, false, "", 0, err
+	}
+	ret, ok := result.([]interface{})
+	if !ok || len(ret) < 4 {
+		return 0, false, "", 0, fmt.Errorf("AssignGroup: unexpected result type %T", result)
+	}
+	gidStr, _ := ret[0].(string)
+	gid, _ := strconv.ParseInt(gidStr, 10, 32)
+	isNewInt, _ := ret[1].(int64)
+	groupJSON, _ = ret[2].(string)
+	flagsInt, _ := ret[3].(int64)
+	if st.hasMongo() && isNewInt == 1 {
+		st.dao.SaveMember(st.bizId, userID, int32(gid))
+		if flagsInt&1 == 1 || flagsInt&2 == 2 {
+			var g Group
+			if json.Unmarshal([]byte(groupJSON), &g) == nil {
+				st.dao.SaveGroup(st.bizId, &g)
+			}
+		}
+	}
+	return int32(gid), isNewInt == 1, groupJSON, int(flagsInt), nil
+}
+
 func (st *Store) SetClaim(userID int64, claimTime int64) error {
 	if !st.available() {
 		return nil
 	}
 	key := rediskeys.GetRankClaimsKey(st.bizId)
-	st.rdb.HSet(key,
+	ctx := context.Background()
+	pipe := st.rdb.Pipeline()
+	pipe.HSet(ctx, key,
 		strconv.FormatInt(userID, 10),
 		strconv.FormatInt(claimTime, 10))
-	st.expireKey(key)
+	pipe.Expire(ctx, key, st.writeTTL())
+	if _, err := pipe.Exec(ctx); err != nil {
+		zaplog.LoggerSugar.Warnf("rank engine: set claim bizId=%s user=%d: %v", st.bizId, userID, err)
+	}
 
 	if st.hasMongo() {
 		st.dao.SaveClaim(st.bizId, userID, claimTime)

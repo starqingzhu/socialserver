@@ -26,6 +26,48 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// rankRPCLog 收敛 handler 的 req/resp 日志样板：入口一行 req，defer 中一行 resp。
+// retErr 非 nil 时 resp 强制 Warn 并附 err（与原有各 handler 的手写 if/else 行为一致）；
+// 否则按构造时指定的级别输出。GM 接口用 logRankGM（"[rank][gm]" 前缀）。
+type rankRPCLog struct {
+	prefix string
+	debug  bool
+	name   string
+}
+
+func newRankRPCLog(prefix string, debug bool, name, reqFormat string, reqArgs ...interface{}) *rankRPCLog {
+	l := &rankRPCLog{prefix: prefix, debug: debug, name: name}
+	format := l.prefix + " " + name + " req " + reqFormat
+	if debug {
+		zaplog.LoggerSugar.Debugf(format, reqArgs...)
+	} else {
+		zaplog.LoggerSugar.Infof(format, reqArgs...)
+	}
+	return l
+}
+
+func logRankRPC(debug bool, name, reqFormat string, reqArgs ...interface{}) *rankRPCLog {
+	return newRankRPCLog("[rank]", debug, name, reqFormat, reqArgs...)
+}
+
+func logRankGM(debug bool, name, reqFormat string, reqArgs ...interface{}) *rankRPCLog {
+	return newRankRPCLog("[rank][gm]", debug, name, reqFormat, reqArgs...)
+}
+
+// resp 在 handler 的 defer 中调用，retErr 取 handler 的命名返回值。
+func (l *rankRPCLog) resp(retErr *error, respFormat string, respArgs ...interface{}) {
+	format := l.prefix + " " + l.name + " resp " + respFormat
+	if err := *retErr; err != nil {
+		zaplog.LoggerSugar.Warnf(format+" err=%v", append(respArgs, err)...)
+		return
+	}
+	if l.debug {
+		zaplog.LoggerSugar.Debugf(format, respArgs...)
+	} else {
+		zaplog.LoggerSugar.Infof(format, respArgs...)
+	}
+}
+
 func registerRank(d *dispatchproto.Dispatcher) error {
 	cmds := []error{
 		dispatchproto.Register(d, dispatch.CmdS2SUpsertScore, handleUpsertScore),
@@ -62,19 +104,14 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 	gameId := meta.GameId
 	// 玩家上报是全场最高频的接口：req/resp 日志降为 Debug（DevelopMode 下仍可见），
 	// 并避免 resp.String() 整条 proto 序列化。排障时可临时调高日志级别。
-	zaplog.LoggerSugar.Debugf("[rank] S2SUpsertScore req bizType=%s actId=%d userId=%d totalScore=%d ts=%d round=%d",
+	rpcLog := logRankRPC(true, "S2SUpsertScore", "bizType=%s actId=%d userId=%d totalScore=%d ts=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.TotalScore, req.Timestamp, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SUpsertScore resp bizType=%s actId=%d userId=%d round=%d err=%v",
-				req.BizType, req.ActId, req.UserId, req.Round, retErr)
-			return
-		}
 		var myRank int64
 		if resp.MyRank != nil {
 			myRank = resp.MyRank.Rank
 		}
-		zaplog.LoggerSugar.Debugf("[rank] S2SUpsertScore resp bizType=%s actId=%d userId=%d rank=%d round=%d msgCode=%v",
+		rpcLog.resp(&retErr, "bizType=%s actId=%d userId=%d rank=%d round=%d msgCode=%v",
 			req.BizType, req.ActId, req.UserId, myRank, resp.CurrentRound, resp.MsgCode)
 	}()
 
@@ -101,7 +138,10 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 		}
 		return status.Errorf(codes.NotFound, "service not found: bizType=%s actId=%d", bizType, req.ActId)
 	}
-	if err := svc.UpsertScore(ctx, req.UserId, req.TotalScore, req.Timestamp, protoAvatarInfoToRank(req.AvatarInfo)); err != nil {
+	// UpsertScore 直接返回写入后的名次快照，无需再调一次 GetMemberRank（省掉重复的
+	// memberGroup 查找与 settled 解析；原实现两者叠加在全场最高频接口上）。
+	snapshot, err := svc.UpsertScore(ctx, req.UserId, req.TotalScore, req.Timestamp, protoAvatarInfoToRank(req.AvatarInfo))
+	if err != nil {
 		if errors.Is(err, rank.ErrInstanceClosed) {
 			zaplog.LoggerSugar.Infof("[rank] S2SUpsertScore activity closed bizType=%s actId=%d userId=%d round=%d",
 				req.BizType, req.ActId, req.UserId, req.Round)
@@ -109,14 +149,6 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 			return nil
 		}
 		return rankErrorToStatus(err)
-	}
-	snapshot, _, err := svc.GetMemberRank(ctx, req.UserId)
-	if err != nil {
-		zaplog.LoggerSugar.Warnf("[rank] S2SUpsertScore GetMemberRank bizType=%s actId=%d userId=%d err=%v",
-			req.BizType, req.ActId, req.UserId, err)
-		resp.MsgCode = commonMsg.MsgCode_CODE_OK
-		resp.CurrentRound = currentRound
-		return nil
 	}
 
 	resp.MsgCode = commonMsg.MsgCode_CODE_OK
@@ -128,16 +160,11 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetRankListRequest, resp *pb.PBS2SGetRankListResponse) (retErr error) {
 	gameId := meta.GameId
 	// 玩家高频查询：日志级别同 handleUpsertScore。
-	zaplog.LoggerSugar.Debugf("[rank] S2SGetRankList req bizType=%s actId=%d userId=%d start=%d end=%d round=%d",
+	rpcLog := logRankRPC(true, "S2SGetRankList", "bizType=%s actId=%d userId=%d start=%d end=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Start, req.End, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetRankList resp bizType=%s actId=%d userId=%d round=%d err=%v",
-				req.BizType, req.ActId, req.UserId, req.Round, retErr)
-		} else {
-			zaplog.LoggerSugar.Debugf("[rank] S2SGetRankList resp bizType=%s actId=%d userId=%d round=%d memberCount=%d currentRound=%d",
-				req.BizType, req.ActId, req.UserId, req.Round, len(resp.Members), resp.CurrentRound)
-		}
+		rpcLog.resp(&retErr, "bizType=%s actId=%d userId=%d round=%d memberCount=%d currentRound=%d",
+			req.BizType, req.ActId, req.UserId, req.Round, len(resp.Members), resp.CurrentRound)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -200,21 +227,16 @@ func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 
 func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetMemberRankRequest, resp *pb.PBS2SGetMemberRankResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Debugf("[rank] S2SGetMemberRank req bizType=%s actId=%d userId=%d round=%d",
+	rpcLog := logRankRPC(true, "S2SGetMemberRank", "bizType=%s actId=%d userId=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetMemberRank resp userId=%d err=%v bizType=%s actId=%d round=%d",
-				req.UserId, retErr, req.BizType, req.ActId, req.Round)
-		} else {
-			var memberRank, score int64
-			if resp.Snapshot != nil {
-				memberRank = resp.Snapshot.Rank
-				score = resp.Snapshot.Score
-			}
-			zaplog.LoggerSugar.Debugf("[rank] S2SGetMemberRank resp userId=%d bizType=%s actId=%d round=%d rank=%d score=%d settleStage=%d",
-				req.UserId, req.BizType, req.ActId, req.Round, memberRank, score, resp.SettleStage)
+		var memberRank, score int64
+		if resp.Snapshot != nil {
+			memberRank = resp.Snapshot.Rank
+			score = resp.Snapshot.Score
 		}
+		rpcLog.resp(&retErr, "userId=%d bizType=%s actId=%d round=%d rank=%d score=%d settleStage=%d",
+			req.UserId, req.BizType, req.ActId, req.Round, memberRank, score, resp.SettleStage)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -270,16 +292,10 @@ func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS
 
 func handleSettle(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SSettleRequest, resp *pb.PBS2SSettleResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SSettle req bizType=%s actId=%d timestamp=%d",
+	rpcLog := logRankRPC(false, "S2SSettle", "bizType=%s actId=%d timestamp=%d",
 		req.BizType, req.ActId, req.Timestamp)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SSettle resp bizType=%s actId=%d err=%v",
-				req.BizType, req.ActId, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SSettle resp bizType=%s actId=%d groupCount=%d",
-				req.BizType, req.ActId, len(resp.Groups))
-		}
+		rpcLog.resp(&retErr, "bizType=%s actId=%d groupCount=%d", req.BizType, req.ActId, len(resp.Groups))
 	}()
 
 	svc, err := lookupEngineService(gameId, rankservice.BizType(req.BizType), req.ActId)
@@ -300,15 +316,9 @@ func handleSettle(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SSettl
 
 func handleGetRewardUsers(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetRewardUsersRequest, resp *pb.PBS2SGetRewardUsersResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetRewardUsers req bizType=%s actId=%d round=%d", req.BizType, req.ActId, req.Round)
+	rpcLog := logRankRPC(false, "S2SGetRewardUsers", "bizType=%s actId=%d round=%d", req.BizType, req.ActId, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetRewardUsers resp bizType=%s actId=%d round=%d err=%v",
-				req.BizType, req.ActId, req.Round, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SGetRewardUsers resp bizType=%s actId=%d round=%d userCount=%d",
-				req.BizType, req.ActId, req.Round, len(resp.UserIds))
-		}
+		rpcLog.resp(&retErr, "bizType=%s actId=%d round=%d userCount=%d", req.BizType, req.ActId, req.Round, len(resp.UserIds))
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -342,16 +352,11 @@ func handleGetRewardUsers(ctx context.Context, meta libdispatch.Meta, req *pb.PB
 
 func handleClaimReward(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SClaimRewardRequest, resp *pb.PBS2SClaimRewardResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SClaimReward req bizType=%s actId=%d userId=%d round=%d",
+	rpcLog := logRankRPC(false, "S2SClaimReward", "bizType=%s actId=%d userId=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SClaimReward resp bizType=%s actId=%d userId=%d round=%d err=%v",
-				req.BizType, req.ActId, req.UserId, req.Round, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SClaimReward resp bizType=%s actId=%d userId=%d round=%d claimed=%v claimTime=%d",
-				req.BizType, req.ActId, req.UserId, req.Round, resp.Claimed, resp.ClaimTime)
-		}
+		rpcLog.resp(&retErr, "bizType=%s actId=%d userId=%d round=%d claimed=%v claimTime=%d",
+			req.BizType, req.ActId, req.UserId, req.Round, resp.Claimed, resp.ClaimTime)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -392,16 +397,11 @@ func handleClaimReward(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 
 func handleGetClaimStatus(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGetClaimStatusRequest, resp *pb.PBS2SGetClaimStatusResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetClaimStatus req bizType=%s actId=%d userId=%d round=%d",
+	rpcLog := logRankRPC(false, "S2SGetClaimStatus", "bizType=%s actId=%d userId=%d round=%d",
 		req.BizType, req.ActId, req.UserId, req.Round)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetClaimStatus resp bizType=%s actId=%d userId=%d round=%d err=%v",
-				req.BizType, req.ActId, req.UserId, req.Round, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SGetClaimStatus resp bizType=%s actId=%d userId=%d round=%d claimed=%v claimTime=%d",
-				req.BizType, req.ActId, req.UserId, req.Round, resp.Claimed, resp.ClaimTime)
-		}
+		rpcLog.resp(&retErr, "bizType=%s actId=%d userId=%d round=%d claimed=%v claimTime=%d",
+			req.BizType, req.ActId, req.UserId, req.Round, resp.Claimed, resp.ClaimTime)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -444,13 +444,9 @@ func handleGetClaimStatus(ctx context.Context, meta libdispatch.Meta, req *pb.PB
 
 func handleListRankBizTypes(_ context.Context, meta libdispatch.Meta, _ *pb.PBS2SListRankBizTypesRequest, resp *pb.PBS2SListRankBizTypesResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SListRankBizTypes gameId=%d", gameId)
+	rpcLog := logRankRPC(false, "S2SListRankBizTypes", "gameId=%d", gameId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SListRankBizTypes resp gameId=%d err=%v", gameId, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SListRankBizTypes resp gameId=%d count=%d bizTypes=[%s]", gameId, len(resp.BizTypes), strings.Join(resp.BizTypes, ","))
-		}
+		rpcLog.resp(&retErr, "gameId=%d count=%d bizTypes=[%s]", gameId, len(resp.BizTypes), strings.Join(resp.BizTypes, ","))
 	}()
 
 	cf, err := configmgr.GetGameConfigByFileName(gameid.GameId(gameId), "RankBase")
@@ -477,14 +473,10 @@ func handleListRankBizTypes(_ context.Context, meta libdispatch.Meta, _ *pb.PBS2
 
 func handleCreateRankConfig(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SCreateRankConfigRequest, resp *pb.PBS2SCreateRankConfigResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SCreateRankConfig req bizType=%s actId=%d openTime=%d closeTime=%d gameEndTime=%d",
+	rpcLog := logRankRPC(false, "S2SCreateRankConfig", "bizType=%s actId=%d openTime=%d closeTime=%d gameEndTime=%d",
 		req.BizType, req.ActId, req.OpenTime, req.CloseTime, req.GameEndTime)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SCreateRankConfig resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SCreateRankConfig resp ok")
-		}
+		rpcLog.resp(&retErr, "ok")
 	}()
 
 	// CloseTime 与 GameEndTime 不能同时缺省：effectiveSettleAt() 会退化为 0，
@@ -512,14 +504,9 @@ func handleCreateRankConfig(ctx context.Context, meta libdispatch.Meta, req *pb.
 
 func handleGetRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SGetRankConfigRequest, resp *pb.PBS2SGetRankConfigResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetRankConfig req bizType=%s actId=%d", req.BizType, req.ActId)
+	rpcLog := logRankRPC(false, "S2SGetRankConfig", "bizType=%s actId=%d", req.BizType, req.ActId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetRankConfig resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SGetRankConfig resp rankCode=%s groupCount=%d memberCount=%d",
-				resp.RankCode, resp.GroupCount, resp.MemberCount)
-		}
+		rpcLog.resp(&retErr, "rankCode=%s groupCount=%d memberCount=%d", resp.RankCode, resp.GroupCount, resp.MemberCount)
 	}()
 
 	svc, err := lookupEngineService(gameId, rankservice.BizType(req.BizType), req.ActId)
@@ -566,14 +553,10 @@ func handleGetRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2S
 
 func handleUpdateRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SUpdateRankConfigRequest, resp *pb.PBS2SUpdateRankConfigResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SUpdateRankConfig req bizType=%s actId=%d openTime=%d closeTime=%d gameEndTime=%d",
+	rpcLog := logRankRPC(false, "S2SUpdateRankConfig", "bizType=%s actId=%d openTime=%d closeTime=%d gameEndTime=%d",
 		req.BizType, req.ActId, req.OpenTime, req.CloseTime, req.GameEndTime)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SUpdateRankConfig resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SUpdateRankConfig resp ok")
-		}
+		rpcLog.resp(&retErr, "ok")
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -593,13 +576,9 @@ func handleUpdateRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PB
 
 func handleDeleteRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SDeleteRankConfigRequest, resp *pb.PBS2SDeleteRankConfigResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SDeleteRankConfig req bizType=%s actId=%d", req.BizType, req.ActId)
+	rpcLog := logRankRPC(false, "S2SDeleteRankConfig", "bizType=%s actId=%d", req.BizType, req.ActId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SDeleteRankConfig resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SDeleteRankConfig resp ok")
-		}
+		rpcLog.resp(&retErr, "ok")
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -614,18 +593,14 @@ func handleDeleteRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PB
 
 func handleListRankConfigs(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SListRankConfigsRequest, resp *pb.PBS2SListRankConfigsResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SListRankConfigs req bizType=%s", req.BizType)
+	rpcLog := logRankRPC(false, "S2SListRankConfigs", "bizType=%s", req.BizType)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SListRankConfigs resp err=%v", retErr)
-		} else {
-			var summaries []string
-			for _, r := range resp.Ranks {
-				summaries = append(summaries, fmt.Sprintf("%s:%d(code=%s settled=%v groups=%d members=%d round=%d type=%s)",
-					r.BizType, r.ActId, r.RankCode, r.Settled, r.GroupCount, r.MemberCount, r.CurrentRound, r.RankType))
-			}
-			zaplog.LoggerSugar.Infof("[rank] S2SListRankConfigs resp count=%d ranks=[%s]", len(resp.Ranks), strings.Join(summaries, ", "))
+		var summaries []string
+		for _, r := range resp.Ranks {
+			summaries = append(summaries, fmt.Sprintf("%s:%d(code=%s settled=%v groups=%d members=%d round=%d type=%s)",
+				r.BizType, r.ActId, r.RankCode, r.Settled, r.GroupCount, r.MemberCount, r.CurrentRound, r.RankType))
 		}
+		rpcLog.resp(&retErr, "count=%d ranks=[%s]", len(resp.Ranks), strings.Join(summaries, ", "))
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -679,13 +654,9 @@ func handleListRankConfigs(_ context.Context, meta libdispatch.Meta, req *pb.PBS
 
 func handleGetRankCurRound(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SGetRankCurRoundRequest, resp *pb.PBS2SGetRankCurRoundResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank] S2SGetRankCurRound req bizType=%s actId=%d", req.BizType, req.ActId)
+	rpcLog := logRankRPC(false, "S2SGetRankCurRound", "bizType=%s actId=%d", req.BizType, req.ActId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank] S2SGetRankCurRound resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank] S2SGetRankCurRound resp currentRound=%v", resp.CurrentRound)
-		}
+		rpcLog.resp(&retErr, "currentRound=%v", resp.CurrentRound)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -715,13 +686,9 @@ func handleGetRankCurRound(_ context.Context, meta libdispatch.Meta, req *pb.PBS
 
 func handleGMGetUserRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGMGetUserRankListRequest, resp *pb.PBS2SGMGetUserRankListResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetUserRankList req userId=%d", req.UserId)
+	rpcLog := logRankGM(false, "S2SGMGetUserRankList", "userId=%d", req.UserId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank][gm] S2SGMGetUserRankList resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetUserRankList resp entryCount=%d", len(resp.Entries))
-		}
+		rpcLog.resp(&retErr, "entryCount=%d", len(resp.Entries))
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -747,14 +714,10 @@ func handleGMGetUserRankList(ctx context.Context, meta libdispatch.Meta, req *pb
 
 func handleGMGetGroupRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGMGetGroupRankListRequest, resp *pb.PBS2SGMGetGroupRankListResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetGroupRankList req bizType=%s actId=%d groupId=%d",
+	rpcLog := logRankGM(false, "S2SGMGetGroupRankList", "bizType=%s actId=%d groupId=%d",
 		req.BizType, req.ActId, req.GroupId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank][gm] S2SGMGetGroupRankList resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetGroupRankList resp memberCount=%d", len(resp.Members))
-		}
+		rpcLog.resp(&retErr, "memberCount=%d", len(resp.Members))
 	}()
 
 	svc, err := lookupEngineService(gameId, rankservice.BizType(req.BizType), req.ActId)
@@ -767,20 +730,14 @@ func handleGMGetGroupRankList(ctx context.Context, meta libdispatch.Meta, req *p
 	}
 	resp.Members = snapshotsToProto(snapshots)
 	resp.MsgCode = commonMsg.MsgCode_CODE_OK
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetGroupRankList bizType=%s actId=%d groupId=%d memberCount=%d",
-		req.BizType, req.ActId, req.GroupId, len(resp.Members))
 	return nil
 }
 
 func handleGMGetRankInstanceList(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SGMGetRankInstanceListRequest, resp *pb.PBS2SGMGetRankInstanceListResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetRankInstanceList req bizType=%s actId=%d", req.BizType, req.ActId)
+	rpcLog := logRankGM(false, "S2SGMGetRankInstanceList", "bizType=%s actId=%d", req.BizType, req.ActId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank][gm] S2SGMGetRankInstanceList resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetRankInstanceList resp groupCount=%d", len(resp.Groups))
-		}
+		rpcLog.resp(&retErr, "groupCount=%d", len(resp.Groups))
 	}()
 
 	svc, err := lookupEngineService(gameId, rankservice.BizType(req.BizType), req.ActId)
@@ -804,14 +761,10 @@ func handleGMGetRankInstanceList(_ context.Context, meta libdispatch.Meta, req *
 
 func handleGMGetInstanceRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2SGMGetInstanceRankListRequest, resp *pb.PBS2SGMGetInstanceRankListResponse) (retErr error) {
 	gameId := meta.GameId
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetInstanceRankList req bizType=%s actId=%d groupId=%d",
+	rpcLog := logRankGM(false, "S2SGMGetInstanceRankList", "bizType=%s actId=%d groupId=%d",
 		req.BizType, req.ActId, req.GroupId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank][gm] S2SGMGetInstanceRankList resp err=%v", retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank][gm] S2SGMGetInstanceRankList resp memberCount=%d", len(resp.Members))
-		}
+		rpcLog.resp(&retErr, "memberCount=%d", len(resp.Members))
 	}()
 
 	svc, err := lookupEngineService(gameId, rankservice.BizType(req.BizType), req.ActId)
@@ -835,13 +788,9 @@ func handleGMGetInstanceRankList(ctx context.Context, meta libdispatch.Meta, req
 func handleDeletePlayerRankData(_ context.Context, meta libdispatch.Meta, req *pb.PBS2SDeletePlayerRankDataRequest, resp *pb.PBS2SDeletePlayerRankDataResponse) (retErr error) {
 	gameId := meta.GameId
 	userId := req.UserId
-	zaplog.LoggerSugar.Infof("[rank][gm] S2SDeletePlayerRankData req userId=%d gameId=%d", userId, gameId)
+	rpcLog := logRankGM(false, "S2SDeletePlayerRankData", "userId=%d gameId=%d", userId, gameId)
 	defer func() {
-		if retErr != nil {
-			zaplog.LoggerSugar.Warnf("[rank][gm] S2SDeletePlayerRankData resp userId=%d err=%v", userId, retErr)
-		} else {
-			zaplog.LoggerSugar.Infof("[rank][gm] S2SDeletePlayerRankData resp userId=%d deletedCount=%d", userId, resp.DeletedCount)
-		}
+		rpcLog.resp(&retErr, "userId=%d deletedCount=%d", userId, resp.DeletedCount)
 	}()
 
 	manager := rankservice.GetGlobalManager()
@@ -872,6 +821,10 @@ func handleDeletePlayerRankData(_ context.Context, meta libdispatch.Meta, req *p
 		zaplog.LoggerSugar.Warnf("DeletePlayerRankData: del member_index key failed, userId=%d, gameId=%d, key=%s, err=%v",
 			userId, gameId, redisKey, err)
 	}
+
+	// 广播到其他节点：RemoveMember 只清了执行节点的内存缓存，其余节点 memberGroup 仍命中，
+	// 收到广播后逐出（G4 跨节点一致性）。
+	manager.PublishMemberDelete(gameId, userId)
 
 	resp.MsgCode = commonMsg.MsgCode_CODE_OK
 	resp.DeletedCount = deletedCount

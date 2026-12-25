@@ -39,11 +39,6 @@ type Config struct {
 	RobotInfos []RobotInfoEntry // 机器人展示信息池
 }
 
-// hasRobots 判断是否配置了机器人。
-func (c *Config) hasRobots() bool {
-	return len(c.RobotTiers) > 0 && len(c.RobotInfos) > 0
-}
-
 func (c *Config) computeBizId() string {
 	prefix := fmt.Sprintf("g%d_%s_%d", c.GameID, c.BizType, c.ActID)
 	if c.RoundIndex > 0 {

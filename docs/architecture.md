@@ -39,9 +39,10 @@ SocialServer 是一个**无状态**的 gRPC 微服务，专门负责游戏内周
 └───────────────────┬─────────────────────────────┘
                     │
 ┌───────────────────▼─────────────────────────────┐
-│         Manager 层  (internal/rank/manager.go)  │
-│  服务注册表：map[bizKey] → RankBizService         │
-│  后台循环：tick(1s) / sync(30s) / subscribe      │
+│    Manager 层  (internal/rank/manager*.go)       │
+│  manager.go        注册表门面 / tick / Service 构造原语 │
+│  manager_sync.go   syncFromMongo / syncFromRedis / 恢复 │
+│  manager_events.go 创建/删除/玩家删除 pub-sub 事件      │
 └───────────────────┬─────────────────────────────┘
                     │
 ┌───────────────────▼─────────────────────────────┐
@@ -64,23 +65,27 @@ socialserver/
   internal/
     server.go                    # 服务生命周期
     rank/
-      manager.go                 # 全局管理器
+      manager.go                 # 注册表门面、后台循环、Service 构造原语（buildService/insertService）
+      manager_sync.go            # syncFromMongo / syncFromRedis / 降级恢复 / warmUp
+      manager_events.go          # 创建/删除/玩家删除广播的发布与订阅处理
       manager_periodic.go        # 周期排行榜 Manager 方法（委托 periodic.Handler）；实现 ServiceRegistrar
       biz_service.go             # 业务服务接口
       types.go                   # 公共类型；PeriodicState/RoundInfo 类型别名
-      member_index.go            # 成员索引
+      member_index.go            # 成员索引（JSON 编码条目，兼容旧冒号格式解码）
       config_loader.go           # JSON 配置加载
       once/biz.go                # 一次性排行榜业务服务适配器（原 timebounded/）
       periodic/
         state.go                 # PeriodicState、RoundInfo：周期状态与轮次推进
         handler.go               # Handler 编排；ServiceRegistrar 接口（解循环依赖）
       engine/
-        service.go               # 核心排行榜引擎
+        service.go               # 核心排行榜引擎（经 FillerDriver 接口驱动填充者）
+        filler.go                # FillerDriver 接口：填充者驱动抽象
+        robot_driver.go          # 机器人实现：生成/增长/档位与展示信息查找
         store.go                 # 双层存储
-        dao.go                   # MongoDB DAO
+        dao.go                   # MongoDB DAO（含机器人 BulkWrite 批量任务）
         group.go                 # 分组管理
         robot.go                 # 机器人算法
-        service_robot.go         # 机器人生成/驱动
+        service_robot.go         # tick 专用软缓存（分组/机器人/榜一分数 Cache-Aside）
         snapshot.go              # 快照工具
         types.go                 # 数据结构
     router/
@@ -116,7 +121,8 @@ socialserver/
 
 ### 2.2 rank.Manager — 全局管理器
 
-**文件**：[internal/rank/manager.go](../internal/rank/manager.go)
+**文件**：[internal/rank/manager.go](../internal/rank/manager.go)（同步与事件逻辑已拆至
+[manager_sync.go](../internal/rank/manager_sync.go) / [manager_events.go](../internal/rank/manager_events.go)）
 
 Manager 是排行榜系统的单例门面，持有两张内存注册表，以及周期排行榜处理器：
 
@@ -148,9 +154,11 @@ InitGlobalManager()
 
 | 循环 | 周期 | 职责 |
 | --- | --- | --- |
-| `tickLoop` | 1 秒 | 遍历所有 Service，触发 `Tick()`（机器人增长 + 自动结算检查） |
-| `syncLoop` | 30 秒 | 从 MongoDB 全量同步，重建丢失的 Service；清理已过期活动 |
-| `subscribeDeleteEvents` | 事件驱动 | 监听 Redis 删除广播，移除本节点内存中对应的 Service 实例 |
+| `tickLoop` | 1 秒 | 遍历所有 Service，触发 `Tick()`（填充者推进 + 自动结算检查） |
+| `syncLoop` | 30 秒 | syncFromRedis 活跃注册表同步 + warmUp + 配置刷新；其中 syncFromMongo 全库同步每 5 分钟一次（活动创建/删除已有 pub/sub 广播，全量同步仅作兜底） |
+| `subscribeDeleteEvents` | 事件驱动 | 监听活动删除广播，移除本节点内存中对应的 Service 实例 |
+| `subscribeCreateEvents` | 事件驱动 | 监听活动创建广播，立即在本节点注册对应 Service |
+| `subscribeMemberDeleteEvents` | 事件驱动 | 监听玩家删除广播，逐出本节点该玩家的 memberGroup 内存缓存（跨节点一致性） |
 
 #### Register / 注销
 
@@ -202,18 +210,18 @@ UpsertScore(userID, score)
 
 | 方法 | 说明 |
 | --- | --- |
-| `UpsertScore(ctx, userID, score, avatarInfo)` | 更新积分，返回排名快照 |
+| `UpsertScore(ctx, userID, score, avatarInfo)` | 更新积分，返回排名快照；老成员免持锁快路径，新成员分组分配为单次 Lua 原子脚本 |
 | `GetMemberRank(ctx, userID)` | 查询单个玩家排名 |
 | `ListGroupRank(ctx, userID, start, end)` | 查询玩家所在组的榜单 |
 | `Settle(ctx)` | 封榜，生成所有分组的结算快照 |
-| `Tick(ctx, now)` | 驱动机器人增长；检查活动是否到期需自动结算 |
+| `Tick(ctx, now)` | 经 FillerDriver 驱动填充者（机器人）增长；检查活动是否到期需自动结算 |
 | `GetRewardUsers(ctx)` | 返回所有组的结算快照（供发奖） |
 | `ClaimReward(ctx, userID)` | 标记用户已领奖 |
 | `GetClaimStatus(ctx, userID)` | 查询领奖状态 |
 
 #### 无状态恢复
 
-Service 在首次业务调用时通过 `ensureLoaded()` 从 Redis 恢复完整运行时状态（分组列表、成员映射、机器人状态），无需依赖本地内存。节点重启或 hash 偏移后自动透明恢复。
+Service 在首次业务调用时通过 `ensureLoaded()` 从 Redis 恢复完整运行时状态（分组列表、成员映射、机器人状态），无需依赖本地内存。分组间 IO 以有界并发（8 路）并行恢复。节点重启或 hash 偏移后自动透明恢复。
 
 ---
 
@@ -300,9 +308,10 @@ Value: SET of strings，每条格式为 "{bizType}:{actID}:{groupID}"
 
 | Key 模式 | 类型 | 说明 |
 | --- | --- | --- |
-| `rank:{instanceID}:mb` | ZSet | 排名主体，score 为积分，member 为 userID |
-| `rank:{instanceID}:info` | Hash | 榜单元数据（state、memberCount、version） |
-| `rank:{instanceID}:members` | Hash | 成员扩展信息（enterTime、sequence 等） |
+| `rank:mb:{instanceID}` | Hash | 排名主体：memberId → 成员元数据 JSON（score/enterTime/sequence/avatar） |
+| `rank:z:{instanceID}` | ZSet | 积分有序索引（memberId，score=积分）：与 rank:mb 同步维护，名次计算 O(log N)；同分 tie-break 由 rank:mb 元数据在等分窗口内精排 |
+| `rank:seq:{instanceID}` | String | 进榜序号原子计数器 |
+| `rank:inst:{instanceID}` | String | 榜单元数据（state、memberCount、version） |
 
 #### 引擎运行时状态（`engine/store.go`）
 
@@ -326,7 +335,8 @@ Value: SET of strings，每条格式为 "{bizType}:{actID}:{groupID}"
 
 | Key 模式 | 类型 | 说明 |
 | --- | --- | --- |
-| `rank:del:event` | Pub/Sub Channel | 活动删除事件广播，value 为 bizKey |
+| `rank:delete` / `rank:create` | Pub/Sub Channel | 活动删除/创建事件广播（删除为 bizKey，创建为 RankConfigDoc JSON） |
+| `rank:member_delete` | Pub/Sub Channel | 玩家删除事件广播（`{"gameId":N,"userId":M}` JSON），各节点逐出内存缓存 |
 
 ### 3.2 MongoDB 集合设计
 
@@ -363,15 +373,18 @@ GameServer
   │       └── 返回 CODE_RANK_ROUND_CHANGED { CurrentRound }
   │
   ├── engine.Service.UpsertScore()
-  │   ├── ensureLoaded()                   ← 首次调用时从 Redis 恢复状态
-  │   ├── 查找 memberGroup[userID]
-  │   │   ├── 已在组 → 直接更新
-  │   │   └── 未在组 → 分配组（必要时新建）
-  │   ├── store.UpsertMemberGroup()        ← Redis Hash 写 userID→groupID
-  │   ├── rankService.UpsertScore()        ← Redis ZSet ZADD（Lua 原子）
-  │   ├── store.SaveMember()               ← Redis Hash + MongoDB async
-  │   └── 若首个真实玩家 → spawnRobotsForGroup()
-  │
+  │   ├── 老成员快路径：内存 memberGroup 命中 → 免持锁直接写
+  │   └── 新成员/懒加载路径：
+  │       ├── ensureLoaded()（持锁，纯内存）
+  │       └── store.AssignGroup()          ← 单次 Lua 原子脚本（锁外执行）：
+  │           查重 → 选未满组/新建 → 原子计数 → 回写组 JSON → 成员映射 → TTL
+  │           （多节点并发分配由 Redis 单线程语义保证）
+  │       └── 若首个真实玩家 → filler.Spawn()（机器人生成）
+  ├── 公共写路径 writeScore()：
+  │   ├── ensureGroupInstance()            ← 实例确认（60s 正向缓存窗口）
+  │   ├── rankService.BatchUpsertScore()   ← Redis ZSet ZADD（Lua 原子）
+  │   ├── GetMemRank()                     ← 返回名次快照（兼作新成员初始 sequence）
+  │   └── store.SaveScore()                ← MongoDB async（$setOnInsert 保 enterTime/seq）
   └── 返回 PBMemberRankInfo（排名、积分、组信息）+ currentRound
 ```
 
@@ -455,19 +468,20 @@ robotID = -(groupID * 10000 + index)
 
 ```text
 tickLoop()  ── 每秒 ──
-  └── 遍历 engineServices
+  └── 遍历 engineServices（NeedsTick 廉价前置过滤）
         └── service.Tick(ctx, now)
-              └── tickAllRobots(ctx, now)
-                    ├── 遍历所有 open 分组
-                    ├── 读取 robot 状态（Redis Hash）
+              ├── TryLockRobotTick（Redis SETNX，多节点单秒单节点）
+              └── filler.TickAll(ctx, now)     ← robotDriver
+                    ├── 遍历所有 open 分组（2s Cache-Aside）
+                    ├── 读取 robot 状态（Redis Hash，2s Cache-Aside）
                     ├── 计算本次增量（CD 检查 + 追赶逻辑 + 分差限制）
                     ├── 若有 PendingScore → 触发超越事件
-                    └── store.SaveRobots() ← Redis + MongoDB 异步持久化
+                    └── store.SaveRobots() ← Redis pipeline + MongoDB BulkWrite 批量任务
 ```
 
 ### 5.5 机器人生成时机
 
-首个真实玩家加入某分组时，调用 `spawnRobotsForGroup()`：
+首个真实玩家加入某分组时，经 `FillerDriver.Spawn()`（robotDriver 实现）：
 
 1. 根据 `RobotTierCfg` 计算各档数量
 2. 生成负数 memberID
@@ -491,11 +505,13 @@ SocialServer 设计为无状态服务，支持多节点部署。一致性通过�
 
 ### 6.3 删除广播
 
-删除活动时，执行节点向 Redis Channel `rank:del:event` 发布 bizKey。所有节点的 `subscribeDeleteEvents` goroutine 收到事件后，从本地 `services` 和 `engineServices` 注册表中移除对应实例，防止"僵尸服务"继续提供查询。
+删除活动时，执行节点向 Redis Channel `rank:delete` 发布 bizKey。所有节点的 `subscribeDeleteEvents` goroutine 收到事件后，从本地 `services` 和 `engineServices` 注册表中移除对应实例，防止"僵尸服务"继续提供查询。
 
-### 6.4 定期全量同步
+删除玩家数据（`S2SDeletePlayerRankData`）同理向 `rank:member_delete` 发布 `{gameId, userId}` 事件：执行节点的 `RemoveMember` 只清本节点内存与 Redis，其他节点的 `memberGroup` 读缓存会命中已删除玩家，收到广播后调用 `EvictMemberCache` 逐出，保证跨节点读一致。
 
-`syncLoop`（30 秒）从 MongoDB 全量拉取活动列表，处理以下场景：
+### 6.4 定期同步与全量兜底
+
+`syncLoop`（30 秒）从 Redis 活跃服务注册表同步并 warmUp；其中 syncFromMongo 全库拉取（每游戏库一次全表 Find）每 5 分钟执行一次，处理以下场景：
 
 - 其他节点创建了新活动（本节点错过了 Register 调用）
 - Redis 数据因过期被清理，需要重建 Service 实例
@@ -576,4 +592,5 @@ SocialServer 注册两个 gRPC 服务：
 
 ---
 
-**最后更新**：2026-08-21
+**最后更新**：2026-12-25（结构优化：Manager 拆分、FillerDriver 抽象、注册收敛；
+rank:z 有序索引使名次计算从全量加载+Go 排序降为 O(log N)，分组分配收敛为单次 Lua 原子脚本）

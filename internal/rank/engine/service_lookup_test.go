@@ -35,11 +35,11 @@ func newLookupTestService(t *testing.T) *Service {
 func TestFindTierUsesMapLookup(t *testing.T) {
 	svc := newLookupTestService(t)
 
-	tier := svc.findTier(2)
+	tier := svc.filler.(*robotDriver).findTier(2)
 	if tier == nil || tier.MaxToken != 200 {
 		t.Fatalf("expected tier 2 with MaxToken=200, got %+v", tier)
 	}
-	if got := svc.findTier(999); got != nil {
+	if got := svc.filler.(*robotDriver).findTier(999); got != nil {
 		t.Fatalf("expected nil for unknown tier, got %+v", got)
 	}
 }
@@ -50,13 +50,13 @@ func TestRobotAvatarInfoUsesMapLookup(t *testing.T) {
 	svc := newLookupTestService(t)
 
 	robot := &robotState{MemberID: -1, InfoID: 22}
-	info := svc.robotAvatarInfo(robot)
+	info := svc.filler.(*robotDriver).robotAvatarInfo(robot)
 	if info == nil || info.Name != "robot-b" || info.UserId != -1 {
 		t.Fatalf("expected robot-b avatar info with UserId=-1, got %+v", info)
 	}
 
 	unknown := &robotState{MemberID: -2, InfoID: 9999}
-	fallback := svc.robotAvatarInfo(unknown)
+	fallback := svc.filler.(*robotDriver).robotAvatarInfo(unknown)
 	if fallback == nil || fallback.Name != "" || fallback.UserId != -2 {
 		t.Fatalf("expected bare fallback AvatarInfo for unknown InfoID, got %+v", fallback)
 	}

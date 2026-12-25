@@ -41,44 +41,22 @@ func (m *Manager) registerSubService(ctx context.Context, bizType BizType, logic
 
 	// 快速路径：已存在则直接返回
 	m.mu.RLock()
-	if existing, ok := m.engineServices[logicalKey]; ok {
-		m.mu.RUnlock()
+	existing, ok := m.engineServices[logicalKey]
+	m.mu.RUnlock()
+	if ok {
 		return existing, nil
 	}
-	m.mu.RUnlock()
 
-	def := rankDefFor(bizType, cfg)
-	if err := m.rankService.RegisterRank(ctx, def); err != nil {
-		return nil, err
-	}
-
-	onMemberJoin := func(userID int64, groupID int32) {
-		m.memberIndex.Track(cfg.GameID, userID, MemberEntry{
-			BizType: bizType,
-			ActID:   cfg.ActID,
-			GroupID: groupID,
-		})
-	}
-	service, err := engine.NewService(m.rankService, cfg, m.rdb, m.dao,
-		engine.WithOnMemberJoin(onMemberJoin), engine.WithRankDef(def))
+	service, err := m.buildService(ctx, bizType, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	// 写锁下二次检查，防止并发调用互相覆盖
-	m.mu.Lock()
-	if existing, ok := m.engineServices[logicalKey]; ok {
-		m.mu.Unlock()
-		return existing, nil
-	}
-	m.services[logicalKey] = newBizServiceWrapper(bizType, service)
-	m.engineServices[logicalKey] = service
-	m.mu.Unlock()
-
-	return service, nil
+	stored, _ := m.insertService(logicalKey, bizType, service)
+	return stored, nil
 }
 
-// replaceSubService 与 registerSubService 相同，但不跳过已存在检查，强制替换 engineServices 中的服务。
+// replaceSubService 与 registerSubService 相同，但不做存在检查，强制替换 engineServices 中的服务。
 // 用于轮次推进时将 logicalKey 指向新一轮的 engine.Service。
 func (m *Manager) replaceSubService(ctx context.Context, bizType BizType, logicalKey string, cfg engine.Config) (*engine.Service, error) {
 	if cfg.RankCode == "" {
@@ -88,29 +66,12 @@ func (m *Manager) replaceSubService(ctx context.Context, bizType BizType, logica
 		cfg.CreateTime = time.Now().UnixMilli()
 	}
 
-	def := rankDefFor(bizType, cfg)
-	if err := m.rankService.RegisterRank(ctx, def); err != nil {
-		return nil, err
-	}
-
-	onMemberJoin := func(userID int64, groupID int32) {
-		m.memberIndex.Track(cfg.GameID, userID, MemberEntry{
-			BizType: bizType,
-			ActID:   cfg.ActID,
-			GroupID: groupID,
-		})
-	}
-	service, err := engine.NewService(m.rankService, cfg, m.rdb, m.dao,
-		engine.WithOnMemberJoin(onMemberJoin), engine.WithRankDef(def))
+	service, err := m.buildService(ctx, bizType, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	m.mu.Lock()
-	m.services[logicalKey] = newBizServiceWrapper(bizType, service)
-	m.engineServices[logicalKey] = service
-	m.mu.Unlock()
-
+	m.forceInsertService(logicalKey, bizType, service)
 	return service, nil
 }
 func (m *Manager) tickPeriodicActivities(ctx context.Context, now int64) {

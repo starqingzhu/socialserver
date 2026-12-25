@@ -34,7 +34,9 @@ socialserver/
 │   ├── rank/                        # 排行榜领域
 │   │   ├── types.go                 # 公共类型：BizType、BizKey、RankTypeOnce/Periodic、PeriodicState/RoundInfo 类型别名
 │   │   ├── biz_service.go           # RankBizService 接口定义
-│   │   ├── manager.go               # 全局 Manager：服务注册、后台 tick/sync/订阅
+│   │   ├── manager.go               # 全局 Manager：注册表门面、tick/配置刷新、Service 构造原语
+│   │   ├── manager_sync.go          # 后台同步：syncFromMongo / syncFromRedis / 启动恢复
+│   │   ├── manager_events.go        # pub/sub 事件：创建/删除/玩家删除广播的发布与订阅
 │   │   ├── manager_periodic.go      # 周期排行榜 Manager 方法（委托 periodic.Handler）；实现 ServiceRegistrar
 │   │   ├── member_index.go          # 成员索引：Redis SET，查询玩家参与的所有排行榜
 │   │   ├── config_loader.go         # 加载 RankBase.json / RobotRank.json 到 engine.Config
@@ -50,8 +52,10 @@ socialserver/
 │   │       ├── types.go             # GroupState、Config、Group、Option
 │   │       ├── service.go           # 核心服务：UpsertScore、GetMemberRank、Settle 等
 │   │       ├── group.go             # 分组管理：ensureGroup、mergeGroups
+│   │       ├── filler.go            # FillerDriver 接口：填充者驱动（Service 只依赖接口）
 │   │       ├── robot.go             # 机器人数据结构与 tick/spawn 算法
-│   │       ├── service_robot.go     # 机器人生成与增长驱动
+│   │       ├── robot_driver.go      # FillerDriver 的机器人实现：生成/增长/档位查找
+│   │       ├── service_robot.go     # tick 专用软缓存（分组/机器人/榜一分数，Cache-Aside）
 │   │       ├── store.go             # Redis + MongoDB 双层存储协调
 │   │       ├── dao.go               # MongoDB DAO（异步 mongoTask 队列）
 │   │       └── snapshot.go          # cloneSnapshots / sliceSnapshots 工具
@@ -61,7 +65,7 @@ socialserver/
 │       │   ├── rpc.go               # gRPC 服务器初始化、keepalive 配置
 │       │   └── social/
 │       │       ├── server.go        # ServerHandler，S2SCompleted stub
-│       │       └── rank_handler.go  # 全部 17 个 RPC Handler 实现
+│       │       └── rank_handler.go  # 全部 19 个 RPC Handler 实现
 │       └── http/
 │           └── router.go            # Gin 路由：/health、/debug/pprof/
 │

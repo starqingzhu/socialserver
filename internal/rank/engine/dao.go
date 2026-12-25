@@ -97,7 +97,7 @@ type PeriodicSavedState struct {
 
 // RankConfigDoc 排行榜配置文档，所有业务类型统一存储于 commonrank.CT_RANK_CONFIG 集合。
 type RankConfigDoc struct {
-	BizKey   string              `bson:"_id"`    // "{bizType}:{actID}" 格式，跨业务唯一
+	BizKey   string              `bson:"_id"` // "{bizType}:{actID}" 格式，跨业务唯一
 	Config   Config              `bson:"config"`
 	Periodic *PeriodicSavedState `bson:"periodic,omitempty"` // 非 nil 表示周期排行榜
 }
@@ -357,24 +357,39 @@ func robotDocID(bizId string, groupID int32, memberID int64) string {
 	return fmt.Sprintf("%s:%d:%d", bizId, groupID, memberID)
 }
 
+// RobotBatchHashFactor 返回机器人写入/删除任务共用的队列 hash 因子。
+// 机器人 upsert 已合并为单条批量任务（hash 粒度 = 组），删除任务必须用同一 hash
+// 才能保证「删除排在同组所有写任务之后」的队列顺序约定，否则跨 shard 乱序会让
+// 删除后的 upsert 复活文档。
+func RobotBatchHashFactor(bizId string, groupID int32) string {
+	return fmt.Sprintf("%s:%d:robots", bizId, groupID)
+}
+
 func (d *DAO) SaveRobots(bizId string, groupID int32, robots []*robotState) error {
 	if !d.available() || len(robots) == 0 {
 		return nil
 	}
 	db := d.dbName(bizId)
+	// 原实现每个机器人推一条 upsert 任务（组 tick 一次 N 条，挤占写队列且放大丢任务概率）；
+	// 合并为一条无序 BulkWrite 批量任务。机器人文档只有 SaveRobots 写入、清理时删除，
+	// 组内乱序无影响；与删除任务间的顺序由 RobotBatchHashFactor 保证。
+	ops := make([]mongoTask.BatchOperation, 0, len(robots))
 	for _, r := range robots {
 		rCopy := *r
 		docID := robotDocID(bizId, groupID, rCopy.MemberID)
-		task := mongoTask.GWriteTaskBuilder.BuildUpsertTaskWithDB(
-			commonrank.CT_RANK_ROBOT,
-			docID,
-			db,
-			bson.M{"_id": docID},
-			bson.M{"$set": bson.M{"bizId": bizId, "groupId": groupID, "memberId": rCopy.MemberID, "state": rCopy}},
-		)
-		if err := queue.PushMongoTask(task); err != nil {
-			zaplog.LoggerSugar.Errorf("rank engine dao: save robot bizId=%s group=%d member=%d: %v", bizId, groupID, rCopy.MemberID, err)
-		}
+		ops = append(ops, mongoTask.BatchOperation{
+			Operation:  mongoTask.OperationUpsert,
+			Database:   db,
+			Collection: commonrank.CT_RANK_ROBOT,
+			Filter:     bson.M{"_id": docID},
+			Document: bson.M{"$set": bson.M{
+				"bizId": bizId, "groupId": groupID, "memberId": rCopy.MemberID, "state": rCopy,
+			}},
+		})
+	}
+	task := mongoTask.NewBatchWriteTask(mongoTask.GWriteTaskBuilder, RobotBatchHashFactor(bizId, groupID), ops)
+	if err := queue.PushMongoTask(task); err != nil {
+		zaplog.LoggerSugar.Errorf("rank engine dao: save robots bizId=%s group=%d: %v", bizId, groupID, err)
 	}
 	return nil
 }
@@ -784,6 +799,24 @@ func (d *DAO) DeleteAllByBizId(bizId string) error {
 		}
 	}
 	return nil
+}
+
+// QueueDeleteRobotDocs 删除机器人文档。hash 因子与 SaveRobots 的批量写任务一致
+// （RobotBatchHashFactor）：机器人写已合并为组粒度批量任务，删除必须用同一 hash 路由到同一
+// worker，才能保证「删除排在同组所有写任务之后」的队列顺序约定。
+func (d *DAO) QueueDeleteRobotDocs(bizId string, groupID int32, docIDs []string) {
+	if !d.available() || len(docIDs) == 0 {
+		return
+	}
+	db := d.dbName(bizId)
+	hash := RobotBatchHashFactor(bizId, groupID)
+	for _, docID := range docIDs {
+		id := docID
+		task := mongoTask.GWriteTaskBuilder.BuildDeleteTaskWithDB(commonrank.CT_RANK_ROBOT, hash, db, bson.M{"_id": id})
+		if err := queue.PushMongoTask(task); err != nil {
+			zaplog.LoggerSugar.Errorf("rank engine dao: queue delete robot %s id=%s: %v", bizId, id, err)
+		}
+	}
 }
 
 // QueueDeleteDocIDs 通过异步队列为已知 docID 列表逐条推送 DeleteOne 任务。

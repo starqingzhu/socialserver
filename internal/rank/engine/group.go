@@ -3,75 +3,13 @@ package engine
 import (
 	"context"
 	"fmt"
-	"sort"
 
 	"common/rank"
 )
 
-// ensureGroupLocked 在持有 s.mu 锁时，获取当前可用分组（有空位且处于 Open 状态）。
-// 分组容量包含真实玩家和机器人，均计入 RankPeopleNum 上限。
-// 若无可用分组则创建新分组并持久化到 Redis。
-//
-// 多节点：每次从 Redis 读取最新分组列表（同步到内存），确保看到其他节点写入的分组和状态变更。
-func (s *Service) ensureGroupLocked() (*Group, error) {
-	// 从 Redis 拉取最新分组列表，合并到内存。
-	// 这样即使其他节点已将某分组标记为 Full / Settled，本节点也能感知到。
-	if s.store.available() {
-		if fresh, err := s.store.LoadGroups(); err == nil && len(fresh) > 0 {
-			sort.Slice(fresh, func(i, j int) bool { return fresh[i].GroupID < fresh[j].GroupID })
-			s.mergeGroupsLocked(fresh)
-		}
-	}
-
-	for _, group := range s.groups {
-		if group.State == GroupStateOpen && group.totalCount() < s.config.RankPeopleNum {
-			return group, nil
-		}
-	}
-
-	var newID int32
-	if s.store.available() {
-		id, err := s.store.NextGroupID()
-		if err != nil {
-			return nil, fmt.Errorf("next group id: %w", err)
-		}
-		newID = id
-	} else {
-		s.nextGroupID++
-		newID = s.nextGroupID
-	}
-
-	group := &Group{
-		GroupID:    newID,
-		InstanceID: s.groupInstanceID(newID),
-		State:      GroupStateOpen,
-	}
-	s.groups = append(s.groups, group)
-	_ = s.store.SaveGroup(group)
-	return group, nil
-}
-
-// mergeGroupsLocked 将从 Redis 加载的分组列表合并到内存。
-// 对已存在的分组，用 Redis 版本覆盖内存版本（Redis 更新）；
-// 对内存中没有的分组，追加进来。
-// 必须在持有 s.mu 锁时调用。
-func (s *Service) mergeGroupsLocked(fresh []*Group) {
-	byID := make(map[int32]*Group, len(s.groups))
-	for _, g := range s.groups {
-		byID[g.GroupID] = g
-	}
-	for _, fg := range fresh {
-		if existing, ok := byID[fg.GroupID]; ok {
-			*existing = *fg // 用 Redis 最新状态覆盖内存
-		} else {
-			s.groups = append(s.groups, fg)
-			byID[fg.GroupID] = fg
-			if fg.GroupID > s.nextGroupID {
-				s.nextGroupID = fg.GroupID
-			}
-		}
-	}
-}
+// 分组分配自 P1 高档改造起整体下沉为 store.AssignGroup 的一次 Lua 原子脚本
+//（旧 ensureGroupLocked/mergeGroupsLocked 的读-改-写路径已删除）；
+// 本文件保留实例确认缓存与 ID 拼装工具。
 
 // groupInstanceState 记录某实例上次向 Redis 确认"存在"的时间。
 // 只做正向缓存（只记录已确认存在），不做否定缓存，因此不会产生误判：
@@ -116,7 +54,7 @@ func (s *Service) ensureGroupInstance(ctx context.Context, instanceID string, gr
 		RankCode:    s.config.RankCode, // 构造后不可变，UpdateConfig 不改写
 		BizId:       s.bizId(),
 		State:       rank.InstanceStateOpen,
-		OpenTime:    s.openTime.Load(),   // 原子副本：本函数在 s.mu 之外运行
+		OpenTime:    s.openTime.Load(), // 原子副本：本函数在 s.mu 之外运行
 		CloseTime:   s.closeTime.Load(),
 		GameEndTime: s.gameEndTime.Load(),
 		CreateTime:  now,

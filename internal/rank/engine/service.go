@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -44,13 +45,10 @@ type Service struct {
 	// 它不参与任何存储结构，只作为 rank:def 到期后无损重建的数据源（缺陷 1）。
 	rankDef commonrank.Rank
 
-	// tierMap/infoMap 由 config.RobotTiers/RobotInfos 预建，供 findTier/robotAvatarInfo
-	// 做 O(1) 查找，替代机器人 tick（每秒×每机器人）时的线性扫描（第 12 条）。
-	// 用 atomic.Value 而非裸 map：UpdateConfig（配置文件热加载）会整体替换它们，
-	// 而 findTier/robotAvatarInfo 在 tick 路径上无锁读取——裸 map 的替换与并发读构成数据竞争。
-	// Load 返回 nil 表示尚未构建（对应配置为空，查找自然未命中）。
-	tierMap atomic.Value // 实际类型 map[int32]*RobotTierCfg
-	infoMap atomic.Value // 实际类型 map[int64]*RobotInfoEntry
+	// filler 填充者驱动（机器人等）。NewService 装配为 robotDriver 并预建查找表；
+	// Enabled()=false 表示当前配置无填充者（如无机器人配置的排行榜），Spawn/TickAll 短路。
+	// 通过接口持有：新增填充者类型无需改动 Service 主体。
+	filler FillerDriver
 
 	// cacheMu 保护以下几个与 s.mu（分组/成员的权威内存状态）无关的"软缓存"：
 	// 它们全部允许在有效期内返回陈旧数据，因此单独用一把锁，不与 s.mu 抢占。
@@ -120,27 +118,9 @@ func NewService(rankService rank.Service, config Config, rdb *goredis.Redis, dao
 	}
 	s.refreshActivityEndLocked()
 	s.store = NewStore(rdb, dao, config.computeBizId(), s.effectiveSettleAt)
-	s.buildRobotLookupMaps()
+	s.filler = newRobotDriver(s)
 	s.store.SaveActivityTimes(config.OpenTime, config.CloseTime, config.GameEndTime)
 	return s, nil
-}
-
-// buildRobotLookupMaps 预建 tierMap/infoMap，供 findTier/robotAvatarInfo O(1) 查找。
-func (s *Service) buildRobotLookupMaps() {
-	if len(s.config.RobotTiers) > 0 {
-		m := make(map[int32]*RobotTierCfg, len(s.config.RobotTiers))
-		for i := range s.config.RobotTiers {
-			m[s.config.RobotTiers[i].TierID] = &s.config.RobotTiers[i]
-		}
-		s.tierMap.Store(m)
-	}
-	if len(s.config.RobotInfos) > 0 {
-		m := make(map[int64]*RobotInfoEntry, len(s.config.RobotInfos))
-		for i := range s.config.RobotInfos {
-			m[s.config.RobotInfos[i].InfoID] = &s.config.RobotInfos[i]
-		}
-		s.infoMap.Store(m)
-	}
 }
 
 // ensureLoaded 首次调用时从 Redis/MongoDB 加载运行时状态，并在 Redis 被清理后完整恢复。
@@ -186,152 +166,191 @@ func (s *Service) ensureLoaded() {
 	}
 
 	ctx := context.Background()
+
+	// 分组数据恢复：每组是独立的 Redis/Mongo IO 序列（2 次 EXISTS + Mongo Find + 可能的
+	// 快照回写），组间无依赖。原实现串行执行，组数多时冷启动/懒加载被 N 组 IO 拖长；
+	// 这里以有界并发并行恢复。并发安全前提：本函数由持 s.mu 的调用方执行，UpdateConfig 等
+	// 写路径都在等这把锁，因此 s.config 在整个并行阶段稳定；goroutine 只读 config/原子副本，
+	// 对 s.settledGroup 的内存写回在 join 后由持锁方统一完成。
+	const restoreConcurrency = 8
+	type restoreResult struct {
+		groupID int32
+		settled []rank.RankMemberSnapshot
+	}
+	resCh := make(chan restoreResult, len(s.groups))
+	var restoreWg sync.WaitGroup
+	sem := make(chan struct{}, restoreConcurrency)
 	for _, g := range s.groups {
-		instanceID := s.groupInstanceID(g.GroupID)
-
-		mbExists, _ := s.store.RdbExists(rediskeys.GetRankMbKey(instanceID))
-		mongoScores, _ := s.store.LoadGroupScores(g.GroupID)
-
-		if mbExists {
-			if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
-				instToRestore := rank.RankInstance{
-					InstanceId:  instanceID,
-					RankCode:    s.config.RankCode,
-					BizId:       s.bizId(),
-					State:       rank.InstanceStateOpen,
-					OpenTime:    s.config.OpenTime,
-					CloseTime:   s.config.CloseTime,
-					GameEndTime: s.config.GameEndTime,
-					CreateTime:  s.config.OpenTime,
-					UpdateTime:  s.config.OpenTime,
-				}
-				if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
-					instToRestore = *mongoInst
-				}
-				_ = s.rankService.RestoreInstance(ctx, instToRestore)
-				zaplog.LoggerSugar.Infof("rank engine: restored missing rank:inst for group %d instanceID=%s", g.GroupID, instanceID)
+		g := g
+		restoreWg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer restoreWg.Done()
+			defer func() { <-sem }()
+			if settled, ok := s.restoreGroupData(ctx, g); ok {
+				resCh <- restoreResult{groupID: g.GroupID, settled: settled}
 			}
+		}()
+	}
+	restoreWg.Wait()
+	close(resCh)
+	for r := range resCh {
+		if s.settledGroup[r.groupID] == nil {
+			s.settledGroup[r.groupID] = r.settled
+		}
+	}
+}
 
-			needBackfill := len(mongoScores) == 0
-			if needBackfill {
-				if snaps, snapErr := s.rankService.Snapshot(ctx, instanceID); snapErr == nil {
-					for _, snap := range snaps {
-						if IsRobotMemberID(snap.MemberId) {
-							continue
-						}
-						et := snap.EnterTime
-						if et == 0 {
-							et = snap.UpdateTime
-						}
-						if wErr := s.store.SaveScore(g.GroupID, snap.MemberId, snap.Score, et, snap.Sequence, snap.UpdateTime, snap.AvatarInfo); wErr != nil {
-							zaplog.LoggerSugar.Warnf("rank engine: backfill score group=%d member=%d: %v", g.GroupID, snap.MemberId, wErr)
-						}
+// restoreGroupData 恢复单个分组的榜单数据（rank:inst / rank:mb / rank:settled 的 Redis 重建
+// 与 Mongo 回填），供 ensureLoaded 有界并发调用。不触碰 s 的内存 map（ settled 快照通过返回值
+// 交回持锁方写缓存）。返回 ok=false 表示没有需要写回内存缓存的结算快照。
+func (s *Service) restoreGroupData(ctx context.Context, g *Group) ([]rank.RankMemberSnapshot, bool) {
+	instanceID := s.groupInstanceID(g.GroupID)
+
+	mbExists, _ := s.store.RdbExists(rediskeys.GetRankMbKey(instanceID))
+	mongoScores, _ := s.store.LoadGroupScores(g.GroupID)
+
+	if mbExists {
+		if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
+			instToRestore := rank.RankInstance{
+				InstanceId:  instanceID,
+				RankCode:    s.config.RankCode,
+				BizId:       s.bizId(),
+				State:       rank.InstanceStateOpen,
+				OpenTime:    s.config.OpenTime,
+				CloseTime:   s.config.CloseTime,
+				GameEndTime: s.config.GameEndTime,
+				CreateTime:  s.config.OpenTime,
+				UpdateTime:  s.config.OpenTime,
+			}
+			if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
+				instToRestore = *mongoInst
+			}
+			_ = s.rankService.RestoreInstance(ctx, instToRestore)
+			zaplog.LoggerSugar.Infof("rank engine: restored missing rank:inst for group %d instanceID=%s", g.GroupID, instanceID)
+		}
+
+		needBackfill := len(mongoScores) == 0
+		if needBackfill {
+			if snaps, snapErr := s.rankService.Snapshot(ctx, instanceID); snapErr == nil {
+				for _, snap := range snaps {
+					if IsRobotMemberID(snap.MemberId) {
+						continue
+					}
+					et := snap.EnterTime
+					if et == 0 {
+						et = snap.UpdateTime
+					}
+					if wErr := s.store.SaveScore(g.GroupID, snap.MemberId, snap.Score, et, snap.Sequence, snap.UpdateTime, snap.AvatarInfo); wErr != nil {
+						zaplog.LoggerSugar.Warnf("rank engine: backfill score group=%d member=%d: %v", g.GroupID, snap.MemberId, wErr)
+					}
+				}
+			}
+		}
+	} else {
+		robotsForGroup, _ := s.store.LoadRobots(g.GroupID)
+		items := make([]rank.RankScoreItem, 0, len(mongoScores)+len(robotsForGroup))
+
+		for _, doc := range mongoScores {
+			items = append(items, rank.RankScoreItem{
+				MemberId:   doc.UserID,
+				Score:      doc.Score,
+				AtTime:     doc.UpdateTime,
+				EnterTime:  doc.EnterTime,
+				Sequence:   doc.Sequence,
+				AvatarInfo: doc.AvatarInfo,
+			})
+		}
+
+		for _, r := range robotsForGroup {
+			var ai *rank.AvatarInfo
+			for _, info := range s.config.RobotInfos {
+				if info.InfoID == r.InfoID {
+					ai = &rank.AvatarInfo{UserId: info.InfoID, Name: info.Name, Avatar: info.Avatar, Frame: info.Frame}
+					break
+				}
+			}
+			items = append(items, rank.RankScoreItem{
+				MemberId:   r.MemberID,
+				Score:      r.Score,
+				AtTime:     r.LastGrowAt,
+				EnterTime:  r.LastGrowAt,
+				AvatarInfo: ai,
+			})
+		}
+
+		if len(items) > 0 {
+			if err := s.rankService.RestoreMembers(ctx, instanceID, items); err != nil {
+				zaplog.LoggerSugar.Warnf("rank engine: restore rank:mb for group %d: %v", g.GroupID, err)
+			}
+		}
+		if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
+			instToRestore := rank.RankInstance{
+				InstanceId:  instanceID,
+				RankCode:    s.config.RankCode,
+				BizId:       s.bizId(),
+				State:       rank.InstanceStateOpen,
+				OpenTime:    s.config.OpenTime,
+				CloseTime:   s.config.CloseTime,
+				GameEndTime: s.config.GameEndTime,
+				CreateTime:  s.config.OpenTime,
+				UpdateTime:  s.config.OpenTime,
+				MemberCount: int64(len(items)),
+			}
+			if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
+				instToRestore = *mongoInst
+			}
+			_ = s.rankService.RestoreInstance(ctx, instToRestore)
+		}
+	}
+
+	if g.State == GroupStateSettled {
+		settledExists, _ := s.store.RdbExists(rediskeys.GetRankSettledKey(instanceID))
+		if settledExists {
+			if mongoSettled, err := s.store.LoadGroupSettled(g.GroupID); err == nil && len(mongoSettled) == 0 {
+				if snaps, snapErr := s.rankService.Snapshot(ctx, instanceID); snapErr == nil && len(snaps) > 0 {
+					if wErr := s.store.SaveSettled(g.GroupID, snaps, s.config.GameEndTime); wErr != nil {
+						zaplog.LoggerSugar.Warnf("rank engine: backfill settled group=%d: %v", g.GroupID, wErr)
 					}
 				}
 			}
 		} else {
-			robotsForGroup, _ := s.store.LoadRobots(g.GroupID)
-			items := make([]rank.RankScoreItem, 0, len(mongoScores)+len(robotsForGroup))
-
-			for _, doc := range mongoScores {
-				items = append(items, rank.RankScoreItem{
-					MemberId:   doc.UserID,
-					Score:      doc.Score,
-					AtTime:     doc.UpdateTime,
-					EnterTime:  doc.EnterTime,
-					Sequence:   doc.Sequence,
-					AvatarInfo: doc.AvatarInfo,
-				})
-			}
-
-			for _, r := range robotsForGroup {
-				var ai *rank.AvatarInfo
-				for _, info := range s.config.RobotInfos {
-					if info.InfoID == r.InfoID {
-						ai = &rank.AvatarInfo{UserId: info.InfoID, Name: info.Name, Avatar: info.Avatar, Frame: info.Frame}
-						break
+			if snaps, err := s.store.LoadGroupSettled(g.GroupID); err == nil && len(snaps) > 0 {
+				// 内存缓存在 join 后由 ensureLoaded 统一写回（本函数并发运行，不能直接写 map）
+				if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
+					instToRestore := rank.RankInstance{
+						InstanceId:  instanceID,
+						RankCode:    s.config.RankCode,
+						BizId:       s.bizId(),
+						State:       rank.InstanceStateSettled,
+						OpenTime:    s.config.OpenTime,
+						CloseTime:   s.config.CloseTime,
+						GameEndTime: s.config.GameEndTime,
+						SettleTime:  s.config.GameEndTime,
+						CreateTime:  s.config.OpenTime,
+						UpdateTime:  s.config.GameEndTime,
+						MemberCount: int64(len(snaps)),
+						Version:     1,
 					}
+					if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
+						instToRestore = *mongoInst
+					}
+					_ = s.rankService.RestoreInstance(ctx, instToRestore)
 				}
-				items = append(items, rank.RankScoreItem{
-					MemberId:   r.MemberID,
-					Score:      r.Score,
-					AtTime:     r.LastGrowAt,
-					EnterTime:  r.LastGrowAt,
-					AvatarInfo: ai,
-				})
-			}
-
-			if len(items) > 0 {
-				if err := s.rankService.RestoreMembers(ctx, instanceID, items); err != nil {
-					zaplog.LoggerSugar.Warnf("rank engine: restore rank:mb for group %d: %v", g.GroupID, err)
-				}
-			}
-			if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
-				instToRestore := rank.RankInstance{
-					InstanceId:  instanceID,
-					RankCode:    s.config.RankCode,
-					BizId:       s.bizId(),
-					State:       rank.InstanceStateOpen,
-					OpenTime:    s.config.OpenTime,
-					CloseTime:   s.config.CloseTime,
-					GameEndTime: s.config.GameEndTime,
-					CreateTime:  s.config.OpenTime,
-					UpdateTime:  s.config.OpenTime,
-					MemberCount: int64(len(items)),
-				}
-				if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
-					instToRestore = *mongoInst
-				}
-				_ = s.rankService.RestoreInstance(ctx, instToRestore)
+				_ = s.rankService.ExpireInstance(ctx, instanceID, s.store.backfillTTL())
+				return snaps, true
 			}
 		}
-
-		if g.State == GroupStateSettled {
-			settledExists, _ := s.store.RdbExists(rediskeys.GetRankSettledKey(instanceID))
-			if settledExists {
-				if mongoSettled, err := s.store.LoadGroupSettled(g.GroupID); err == nil && len(mongoSettled) == 0 {
-					if snaps, snapErr := s.rankService.Snapshot(ctx, instanceID); snapErr == nil && len(snaps) > 0 {
-						if wErr := s.store.SaveSettled(g.GroupID, snaps, s.config.GameEndTime); wErr != nil {
-							zaplog.LoggerSugar.Warnf("rank engine: backfill settled group=%d: %v", g.GroupID, wErr)
-						}
-					}
-				}
-			} else {
-				if snaps, err := s.store.LoadGroupSettled(g.GroupID); err == nil && len(snaps) > 0 {
-					s.settledGroup[g.GroupID] = snaps
-					s.store.RestoreSettled(instanceID, snaps)
-					if instExists, _ := s.store.RdbExists(rediskeys.GetRankInstKey(instanceID)); !instExists {
-						instToRestore := rank.RankInstance{
-							InstanceId:  instanceID,
-							RankCode:    s.config.RankCode,
-							BizId:       s.bizId(),
-							State:       rank.InstanceStateSettled,
-							OpenTime:    s.config.OpenTime,
-							CloseTime:   s.config.CloseTime,
-							GameEndTime: s.config.GameEndTime,
-							SettleTime:  s.config.GameEndTime,
-							CreateTime:  s.config.OpenTime,
-							UpdateTime:  s.config.GameEndTime,
-							MemberCount: int64(len(snaps)),
-							Version:     1,
-						}
-						if mongoInst, err2 := s.store.LoadGroupInst(g.GroupID); err2 == nil && mongoInst != nil {
-							instToRestore = *mongoInst
-						}
-						_ = s.rankService.RestoreInstance(ctx, instToRestore)
-					}
-				}
-			}
-		}
-
-		// 恢复路径写出的 rank:inst/rank:mb/rank:seq/rank:settled 都不带 TTL（RestoreInstance 用
-		// 裸 Set、RestoreMembers 的 Lua 只 HSET），这里补一次，覆盖上面所有分支。
-		// 用 backfillTTL() 而不是 writeTTL()：这是"重设已有 key 生命周期"的路径，必须带
-		// SettledCacheTTL 下限——活动早已结束（writeTTL 退化为 1 分钟钳制值）时若用 writeTTL，
-		// 会把这几个 key 连同 rank:settled 一起在 1 分钟内删掉，正是缺陷 4。
-		// 对仍活跃的分组这一步是幂等的（同一个绝对到期时刻），也顺带修复历史上遗留的无 TTL key。
-		_ = s.rankService.ExpireInstance(ctx, instanceID, s.store.backfillTTL())
 	}
+
+	// 恢复路径写出的 rank:inst/rank:mb/rank:seq/rank:settled 都不带 TTL（RestoreInstance 用
+	// 裸 Set、RestoreMembers 的 Lua 只 HSET），这里补一次，覆盖上面所有分支。
+	// 用 backfillTTL() 而不是 writeTTL()：这是"重设已有 key 生命周期"的路径，必须带
+	// SettledCacheTTL 下限——活动早已结束（writeTTL 退化为 1 分钟钳制值）时若用 writeTTL，
+	// 会把这几个 key 连同 rank:settled 一起在 1 分钟内删掉，正是缺陷 4。
+	// 对仍活跃的分组这一步是幂等的（同一个绝对到期时刻），也顺带修复历史上遗留的无 TTL key。
+	_ = s.rankService.ExpireInstance(ctx, instanceID, s.store.backfillTTL())
+	return nil, false
 }
 
 // WarmUp 主动触发 ensureLoaded，确保该服务的所有分组数据已从 Redis/MongoDB 恢复。
@@ -453,16 +472,15 @@ func (s *Service) canUpdateScore(now int64) rank.InstanceStateType {
 // 读的是原子副本，因此可以在 s.mu 之外安全调用（Store 的 TTL 闭包正是这样做的）。
 func (s *Service) effectiveSettleAt() int64 { return s.activityEnd.Load() }
 
-// hasRobots 等价于 config.hasRobots()（tiers 与 infos 均非空），但读的是 atomic.Value
-// 预建映射。Tick 在 s.mu 之外运行，直接读 config 的 slice header 会与 UpdateConfig
-// 的切片替换构成数据竞争；buildRobotLookupMaps 只在对应切片非空时 Store 映射，
-// 因此两个映射均非 nil 恰好等价于原判断。
-func (s *Service) hasRobots() bool {
-	return s.tierMap.Load() != nil && s.infoMap.Load() != nil
+// hasFiller 报告当前配置下是否有填充者（机器人等）需要每秒推进。
+// 委托给 FillerDriver.Enabled()（内部 atomic.Value，可在 s.mu 之外无锁调用）；
+// 保留 filler 的 nil 判断以兼容测试里不经 NewService 构造的零值 Service。
+func (s *Service) hasFiller() bool {
+	return s.filler != nil && s.filler.Enabled()
 }
 
 // NeedsTick 报告本服务在 now 这一秒是否有事可做，供 Manager.tickServices 提交前做
-// 廉价过滤——"既无机器人、又远未到结算点、且已结算完毕"的服务不再每秒提交进协程池。
+// 廉价过滤——"既无填充者、又远未到结算点、且已结算完毕"的服务不再每秒提交进协程池。
 // 只读原子值，可在 s.mu 之外调用；判断是保守的：返回 true 不保证有事，返回 false
 // 才承诺无事（漏 tick 的方向不会发生， NeedsTick=false 时 Tick 也必然全程短路）。
 func (s *Service) NeedsTick(now int64) bool {
@@ -474,7 +492,7 @@ func (s *Service) NeedsTick(now int64) bool {
 		return false // 已按当前配置结算完毕，Tick 必然在短路分支返回
 	}
 	if now < settleAt {
-		return s.hasRobots() // 未结束：只有机器人才需要每秒推进
+		return s.hasFiller() // 未结束：只有填充者才需要每秒推进
 	}
 	return true // 到达/越过结算点：需要 close + settle
 }
@@ -503,10 +521,10 @@ func (s *Service) Tick(ctx context.Context, now int64) error {
 		return nil
 	}
 
-	if s.hasRobots() && now < settleAt {
-		// Multi-node guard: only one node ticks robots per second per service.
+	if s.hasFiller() && now < settleAt {
+		// Multi-node guard: only one node ticks fillers per second per service.
 		if s.store.TryLockRobotTick(now) {
-			s.tickAllRobots(ctx, now)
+			s.filler.TickAll(ctx, now)
 		}
 	}
 	if now < settleAt {
@@ -534,68 +552,161 @@ func (s *Service) Tick(ctx context.Context, now int64) error {
 }
 
 // UpsertScore 写入用户得分，自动分组，首位真实玩家进入时生成机器人。
-func (s *Service) UpsertScore(ctx context.Context, userID int64, totalScore int64, now int64, avatarInfo *rank.AvatarInfo) error {
+// 返回写入后的名次快照，RPC 层直接用它填响应，无需再调一次 GetMemberRank。
+func (s *Service) UpsertScore(ctx context.Context, userID int64, totalScore int64, now int64, avatarInfo *rank.AvatarInfo) (*rank.RankMemberSnapshot, error) {
 	switch s.canUpdateScore(now) {
 	case rank.InstanceStateOpen:
 		// ok
 	case rank.InstanceStateClosed, rank.InstanceStateSettled:
-		return rank.ErrInstanceClosed
+		return nil, rank.ErrInstanceClosed
 	default:
-		return rank.ErrInstanceNotOpen
+		return nil, rank.ErrInstanceNotOpen
 	}
 
-	s.mu.Lock()
-	s.ensureLoaded()
-
-	if _, ok := s.memberGroup[userID]; !ok {
-		if gid, found, _ := s.store.GetMember(userID); found {
-			s.memberGroup[userID] = gid
+	// 老成员热路径：内存索引命中时完全绕过写锁与锁内 Redis IO。
+	// 并发安全：memberGroup 只在 ensureLoaded、写锁段和 RemoveMember（均持写锁）中变更，
+	// 读锁检查命中即返回的那个 groupID 是稳定的；未命中走下面的完整路径（新成员或懒加载）。
+	if s.loaded.Load() {
+		s.mu.RLock()
+		groupID, ok := s.memberGroup[userID]
+		s.mu.RUnlock()
+		if ok {
+			return s.writeScore(ctx, userID, totalScore, now, avatarInfo, groupID, false)
 		}
 	}
 
+	// 慢路径。先只做内存判定（持锁但零 IO），随后分组分配整体下沉为一次 Redis Lua
+	// 原子脚本（P1 高档）在 s.mu 之外执行——多节点并发分配由 Redis 单线程语义保证，
+	// s.mu 只用于内存态回写，持锁时间从「5+ 次 Redis RTT」降到「两次纯内存 map 操作」。
+	s.mu.Lock()
+	s.ensureLoaded()
+	_, inMemory := s.memberGroup[userID]
+	s.mu.Unlock()
+
+	var groupID int32
 	isNewMember := false
 	needSpawnRobots := false
 	spawnCapacity := int32(0)
-	if _, ok := s.memberGroup[userID]; !ok {
-		group, err := s.ensureGroupLocked()
-		if err != nil {
+	var assigned *Group
+
+	if !inMemory {
+		if !s.store.available() {
+			// 纯内存模式（无 Redis，仅单测）：分组分配退化为进程内自增
+			s.mu.Lock()
+			groupID, assigned = s.assignGroupInMemoryLocked(userID)
+			isNewMember = true
 			s.mu.Unlock()
-			return err
-		}
-		isNewMember = true
-		s.memberGroup[userID] = group.GroupID
-		newCount, _ := s.store.IncrRealCount(group)
-		group.RealCount = newCount
-		_ = s.store.SetMember(userID, group.GroupID)
-		if s.onMemberJoin != nil {
-			s.onMemberJoin(userID, group.GroupID)
+		} else {
+			// 容量与档位在读锁内快照：UpdateConfig 持写锁替换，Lua 参数不能读到撕裂的 config。
+			s.mu.RLock()
+			capacity := s.config.RankPeopleNum
+			s.mu.RUnlock()
+
+			gid, isNew, groupJSON, _, aerr := s.store.AssignGroup(s.config.RankCode, userID, capacity)
+			if aerr != nil {
+				return nil, aerr
+			}
+			groupID = gid
+			isNewMember = isNew
+
+			var g Group
+			if jerr := json.Unmarshal([]byte(groupJSON), &g); jerr != nil {
+				// 极少见（脚本返回值损坏）：保守回退——内存只记映射，组列表等下次加载再同步
+				zaplog.LoggerSugar.Warnf("rank engine: assign group decode groupJSON user=%d bizId=%s: %v", userID, s.bizId(), jerr)
+			} else {
+				assigned = &g
+			}
+			s.mu.Lock()
+			s.memberGroup[userID] = gid
+			if assigned != nil {
+				s.syncGroupStateLocked(assigned)
+			}
+			s.mu.Unlock()
 		}
 
-		needSpawnRobots = group.RealCount == 1 && s.config.hasRobots()
-		spawnCapacity = s.config.RankPeopleNum - group.RealCount
-		if needSpawnRobots {
-			plan := buildRobotSpawnPlan(s.config.RobotTiers, spawnCapacity)
-			group.RobotCount = totalRobotsInPlan(plan)
-			_ = s.store.SaveGroup(group)
+		if isNewMember {
+			if s.onMemberJoin != nil {
+				s.onMemberJoin(userID, groupID)
+			}
+			var realCount int32
+			if assigned != nil {
+				realCount = assigned.RealCount
+			}
+			needSpawnRobots = realCount == 1 && s.hasFiller()
+			if needSpawnRobots && assigned != nil {
+				s.mu.RLock()
+				capacity := s.config.RankPeopleNum
+				tiers := s.config.RobotTiers
+				s.mu.RUnlock()
+				spawnCapacity = capacity - realCount
+				plan := buildRobotSpawnPlan(tiers, spawnCapacity)
+				assigned.RobotCount = totalRobotsInPlan(plan)
+				if assigned.totalCount() >= capacity {
+					assigned.State = GroupStateFull
+				}
+				_ = s.store.SaveGroup(assigned)
+				s.mu.Lock()
+				s.syncGroupStateLocked(assigned)
+				s.mu.Unlock()
+			}
 		}
-		if group.totalCount() >= s.config.RankPeopleNum {
-			group.State = GroupStateFull
-			_ = s.store.SaveGroup(group)
+	} else {
+		s.mu.RLock()
+		groupID = s.memberGroup[userID]
+		s.mu.RUnlock()
+	}
+
+	snapshot, err := s.writeScore(ctx, userID, totalScore, now, avatarInfo, groupID, isNewMember)
+	if err != nil {
+		return nil, err
+	}
+
+	if needSpawnRobots {
+		if err := s.filler.Spawn(ctx, groupID, spawnCapacity, now); err != nil {
+			zaplog.LoggerSugar.Warnf("rank engine: spawn fillers for group %d failed: %v", groupID, err)
 		}
 	}
-	groupID := s.memberGroup[userID]
 
+	return snapshot, nil
+}
+
+// assignGroupInMemoryLocked 是纯内存模式（无 Redis）下的分组分配：找未满 open 组，
+// 无则新建。仅单测使用。必须在持有 s.mu 时调用。
+func (s *Service) assignGroupInMemoryLocked(userID int64) (int32, *Group) {
+	for _, group := range s.groups {
+		if group.State == GroupStateOpen && group.totalCount() < s.config.RankPeopleNum {
+			group.RealCount++
+			s.memberGroup[userID] = group.GroupID
+			return group.GroupID, group
+		}
+	}
+	s.nextGroupID++
+	group := &Group{
+		GroupID:    s.nextGroupID,
+		InstanceID: s.groupInstanceID(s.nextGroupID),
+		State:      GroupStateOpen,
+		RealCount:  1,
+	}
+	s.groups = append(s.groups, group)
+	s.memberGroup[userID] = group.GroupID
+	return group.GroupID, group
+}
+
+// writeScore 执行实际的榜单写入（实例确认/驱逐恢复 + ZADD + Mongo 异步持久化），
+// 并返回写入后的名次快照。老成员热路径与新成员路径共用。
+// isNewMember=true 时把快照的 Sequence/EnterTime 作为 Mongo $setOnInsert 的初始值。
+func (s *Service) writeScore(ctx context.Context, userID int64, totalScore int64, now int64, avatarInfo *rank.AvatarInfo, groupID int32, isNewMember bool) (*rank.RankMemberSnapshot, error) {
 	instanceID := s.groupInstanceID(groupID)
-	alreadyLoaded := s.loaded.Load()
-	s.mu.Unlock()
 
 	// rank:mb 驱逐检查合并进实例验证窗口：稳态下（60s 内已确认过实例存在）
 	// 不再每次写入都 EXISTS 一次；只在重新验证窗口顺带检查并恢复。
 	verified, err := s.ensureGroupInstance(ctx, instanceID, groupID, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if alreadyLoaded && verified && s.store.available() {
+	// loaded 在 ensureLoaded 成功时必为 true（store 不可用时 ensureLoaded 提前返回、
+	// loaded 保持 false），与原实现显式捕获 alreadyLoaded 等价。
+	if s.loaded.Load() && verified && s.store.available() {
 		if mbExists, _ := s.store.RdbExists(rediskeys.GetRankMbKey(instanceID)); !mbExists {
 			s.recoverGroupData(ctx, groupID, instanceID)
 		}
@@ -607,28 +718,25 @@ func (s *Service) UpsertScore(ctx context.Context, userID int64, totalScore int6
 		EnterTime:  now,
 		AvatarInfo: avatarInfo,
 	}}); err != nil {
-		return err
+		return nil, err
 	}
+
+	// 名次快照：RPC 响应需要；新成员的 Sequence 同时作为 Mongo 初始序号。
+	// 查询失败不阻断写入（与原实现 GetMemberRank 失败仅告警的语义一致）。
+	snapshot, _ := s.rankService.GetMemRank(ctx, instanceID, userID)
 
 	enterTimeForMongo := int64(0)
 	seqForMongo := int64(0)
 	if isNewMember {
 		enterTimeForMongo = now
-		if snap, snapErr := s.rankService.GetMemRank(ctx, instanceID, userID); snapErr == nil && snap != nil {
-			seqForMongo = snap.Sequence
+		if snapshot != nil {
+			seqForMongo = snapshot.Sequence
 		}
 	}
 	if err := s.store.SaveScore(groupID, userID, totalScore, enterTimeForMongo, seqForMongo, now, avatarInfo); err != nil {
 		zaplog.LoggerSugar.Warnf("rank engine: save score to mongo group=%d user=%d: %v", groupID, userID, err)
 	}
-
-	if needSpawnRobots {
-		if err := s.spawnRobotsForGroup(ctx, groupID, spawnCapacity, now); err != nil {
-			zaplog.LoggerSugar.Warnf("rank engine: spawn robots for group %d failed: %v", groupID, err)
-		}
-	}
-
-	return nil
+	return snapshot, nil
 }
 
 // resolveSettled 解析分组的已结算快照：cached 是调用方持锁时读到的内存缓存，命中直接返回；
@@ -638,39 +746,64 @@ func (s *Service) resolveSettled(groupID int32, cached []rank.RankMemberSnapshot
 	if len(cached) > 0 {
 		return cached
 	}
-	instanceID := s.groupInstanceID(groupID)
+	// B4：内存组状态已知时跳过 Redis HGET——玩家查询热路径每个请求省一次往返。
+	// 安全性：他节点把组结算后 zset 冻结（停止写入），此时读 live 数据与结算快照内容一致；
+	// 本节点结算（Settle）会同步内存组状态，下一条查询即走上面的缓存命中分支。
+	if known := s.memoryGroupState(groupID); known != nil {
+		if known.State != GroupStateSettled {
+			return nil
+		}
+		// 命中已结算分组时先读内存快照缓存本身（旧语义的内存分支），为空才回源加载
+		s.mu.RLock()
+		mem := s.settledGroup[groupID]
+		s.mu.RUnlock()
+		if len(mem) > 0 {
+			return mem
+		}
+		instanceID := known.InstanceID
+		if instanceID == "" {
+			// 内存组可能由旧路径构造而未填 InstanceID（如单测直接注入），按规则拼接
+			instanceID = s.groupInstanceID(groupID)
+		}
+		return s.loadAndCacheSettled(groupID, instanceID)
+	}
+	// 内存未知（懒加载未覆盖该组）：回源 Redis 确认。
 	if g, _ := s.store.LoadGroupByID(groupID); g != nil {
 		if g.State == GroupStateSettled {
 			return s.loadAndCacheSettled(groupID, g.InstanceID)
 		}
-		return nil
 	}
-	needLoad := false
-	s.mu.Lock()
+	return nil
+}
+
+// memoryGroupState 返回内存中已知分组状态的副本；未知返回 nil。
+func (s *Service) memoryGroupState(groupID int32) *Group {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, mg := range s.groups {
 		if mg != nil && mg.GroupID == groupID {
-			if mg.State == GroupStateSettled {
-				cached = cloneSnapshots(s.settledGroup[groupID])
-				if len(cached) == 0 {
-					needLoad = true
-				}
-			}
-			break
+			cp := *mg
+			return &cp
 		}
 	}
-	s.mu.Unlock()
-	if needLoad {
-		return s.loadAndCacheSettled(groupID, instanceID)
-	}
-	return cached
+	return nil
 }
 
 // ListGroupRank 查询指定分组的排行榜区间（0-based 闭区间）。
 func (s *Service) ListGroupRank(ctx context.Context, groupID int32, start int64, end int64) ([]rank.RankMemberSnapshot, error) {
-	s.mu.Lock()
-	s.ensureLoaded()
-	settled := cloneSnapshots(s.settledGroup[groupID])
-	s.mu.Unlock()
+	// B3：已加载时走读锁快路径（原实现持写锁，与上报慢路径互斥）；
+	// 返回的是 settledGroup 共享只读切片，下游 sliceSnapshots 会克隆，不得原地修改。
+	var settled []rank.RankMemberSnapshot
+	if s.loaded.Load() {
+		s.mu.RLock()
+		settled = s.settledGroup[groupID]
+		s.mu.RUnlock()
+	} else {
+		s.mu.Lock()
+		s.ensureLoaded()
+		settled = s.settledGroup[groupID]
+		s.mu.Unlock()
+	}
 
 	settled = s.resolveSettled(groupID, settled)
 
@@ -694,18 +827,33 @@ func (s *Service) ListGroupRank(ctx context.Context, groupID int32, start int64,
 
 // GetMemberRank 查询指定用户的名次快照及所在分组。
 func (s *Service) GetMemberRank(ctx context.Context, userID int64) (*rank.RankMemberSnapshot, int32, error) {
-	s.mu.Lock()
-	s.ensureLoaded()
-	groupID, ok := s.memberGroup[userID]
-	if !ok {
-		if gid, found, _ := s.store.GetMember(userID); found {
-			s.memberGroup[userID] = gid
-			groupID = gid
-			ok = true
+	// B3：已加载时走读锁快路径；settled 为共享只读切片（下游只遍历/拷贝）。
+	var groupID int32
+	var ok bool
+	var settled []rank.RankMemberSnapshot
+	if s.loaded.Load() {
+		s.mu.RLock()
+		groupID, ok = s.memberGroup[userID]
+		if ok {
+			settled = s.settledGroup[groupID]
 		}
+		s.mu.RUnlock()
+	} else {
+		s.mu.Lock()
+		s.ensureLoaded()
+		groupID, ok = s.memberGroup[userID]
+		if !ok {
+			if gid, found, _ := s.store.GetMember(userID); found {
+				s.memberGroup[userID] = gid
+				groupID = gid
+				ok = true
+			}
+		}
+		if ok {
+			settled = s.settledGroup[groupID]
+		}
+		s.mu.Unlock()
 	}
-	settled := cloneSnapshots(s.settledGroup[groupID])
-	s.mu.Unlock()
 
 	if !ok {
 		return nil, 0, nil
@@ -1111,7 +1259,11 @@ func (s *Service) UpdateConfig(cfg Config) {
 		s.config.RobotInfos = cfg.RobotInfos
 	}
 	if len(cfg.RobotTiers) > 0 || len(cfg.RobotInfos) > 0 {
-		s.buildRobotLookupMaps()
+		// 同步刷新填充者驱动的查找表（内部原子替换，tick 路径无锁读）。
+		// filler 恒非 nil（NewService 装配）；nil 判断兼容零值 Service。
+		if s.filler != nil {
+			s.filler.ConfigChanged(cfg.RobotTiers, cfg.RobotInfos)
+		}
 	}
 	// 时间字段已被改写，同步 activityEnd 原子副本：Store 的 TTL 闭包读的就是它，
 	// 否则 GM 推后截止时间后，后续写入仍按旧的活动结束时刻算过期时间。
@@ -1192,6 +1344,15 @@ func (s *Service) GetMemberGroupID(userID int64) (groupID int32, ok bool) {
 	defer s.mu.RUnlock()
 	groupID, ok = s.memberGroup[userID]
 	return
+}
+
+// EvictMemberCache 仅从内存 memberGroup 逐出指定用户，不做任何 Redis/Mongo IO。
+// 供跨节点删除广播使用：执行删除的节点已清掉 Redis 中的权威数据，其余节点只需失效本节点缓存，
+// 下次查询未命中会自然回源（并发现已删除）。
+func (s *Service) EvictMemberCache(userID int64) {
+	s.mu.Lock()
+	delete(s.memberGroup, userID)
+	s.mu.Unlock()
 }
 
 // RemoveMember 从本活动中移除指定用户：清理内存缓存、Redis 热数据，并排队删除 MongoDB 文档。

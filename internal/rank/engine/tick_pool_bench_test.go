@@ -83,7 +83,7 @@ func newBenchServiceOn(tb testing.TB, rdb *goredis.Redis, rs commonrank.Service,
 // actID 必须每个 Service 各不相同：bizId = "{bizType}_{actID}" 是实例 ID 与全部
 // rank key 的组成部分，actID 相同会让多个 Service 撞在同一批 key 上（实例重复创建）。
 //
-// 直接构造持久化状态而不用 UpsertScore 灌数据：ensureGroupLocked 每建一个新成员都会
+// 直接构造持久化状态而不用 UpsertScore 灌数据：每个新成员都会触发一次分组分配
 // LoadGroups 一次，灌 G 个分组是 O(G²) 的 Redis 往返，会把压测时间全花在建数据上。
 func newBenchServiceShaped(tb testing.TB, rdb *goredis.Redis, rs commonrank.Service, bizType, rankCode string, actID int32, sh benchShape) *Service {
 	tb.Helper()

@@ -195,7 +195,7 @@ func TestSpawnRobotsForGroupInvalidatesRobotsCache(t *testing.T) {
 	svc.cacheMu.Unlock()
 
 	now := time.Now().UnixMilli()
-	if err := svc.spawnRobotsForGroup(context.Background(), groupID, 5, now); err != nil {
+	if err := svc.filler.(*robotDriver).Spawn(context.Background(), groupID, 5, now); err != nil {
 		t.Fatalf("spawnRobotsForGroup: %v", err)
 	}
 

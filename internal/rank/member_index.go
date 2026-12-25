@@ -2,7 +2,7 @@ package rankservice
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -26,11 +26,32 @@ func NewMemberIndex(rdb *goredis.Redis, ttl time.Duration) *MemberIndex {
 	}
 }
 
-func encodeMemberEntry(e MemberEntry) string {
-	return fmt.Sprintf("%s:%d:%d", e.BizType, e.ActID, e.GroupID)
+// memberEntryJSON 是 Redis 中成员索引条目的序列化形式。
+// 原为 "{bizType}:{actID}:{groupID}" 冒号拼接——bizType 隐含"不含冒号"的约定，脆弱；
+// 改为显式 JSON 字段（G3）。
+type memberEntryJSON struct {
+	BizType string `json:"bizType"`
+	ActID   int32  `json:"actId"`
+	GroupID int32  `json:"groupId"`
 }
 
+func encodeMemberEntry(e MemberEntry) string {
+	data, _ := json.Marshal(memberEntryJSON{
+		BizType: string(e.BizType),
+		ActID:   e.ActID,
+		GroupID: e.GroupID,
+	})
+	return string(data)
+}
+
+// decodeMemberEntry 优先按 JSON 解析；失败时回退旧版冒号格式——存量索引条目带 7 天 TTL，
+// 过渡期内的混合数据仍可解码。
 func decodeMemberEntry(s string) (MemberEntry, bool) {
+	var j memberEntryJSON
+	if err := json.Unmarshal([]byte(s), &j); err == nil && j.BizType != "" {
+		return MemberEntry{BizType: BizType(j.BizType), ActID: j.ActID, GroupID: j.GroupID}, true
+	}
+
 	parts := strings.SplitN(s, ":", 3)
 	if len(parts) != 3 {
 		return MemberEntry{}, false
@@ -53,9 +74,16 @@ func decodeMemberEntry(s string) (MemberEntry, bool) {
 func (idx *MemberIndex) Track(gameId int32, userID int64, entry MemberEntry) {
 	if idx.rdb != nil {
 		key := rediskeys.GetGameRankMemberIndexKey(gameId, userID)
-		idx.rdb.SAdd(key, encodeMemberEntry(entry))
+		// SAdd + Expire 合并进一次 pipeline：Track 在玩家首次入榜的热路径上，
+		// 原实现 2 次独立往返。
+		ctx := context.Background()
+		pipe := idx.rdb.Pipeline()
+		pipe.SAdd(ctx, key, encodeMemberEntry(entry))
 		if idx.ttl > 0 {
-			idx.rdb.Expire(key, idx.ttl)
+			pipe.Expire(ctx, key, idx.ttl)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			zaplog.LoggerSugar.Warnf("rank: member index track user=%d gameId=%d: %v", userID, gameId, err)
 		}
 		return
 	}

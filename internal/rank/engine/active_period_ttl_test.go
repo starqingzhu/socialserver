@@ -70,7 +70,7 @@ func TestActivePeriodWritePathLeavesNoPermanentKey(t *testing.T) {
 
 	now := time.Now().UnixMilli()
 	for i := 0; i < 5; i++ {
-		if err := svc.UpsertScore(context.Background(), int64(2000+i), int64(100*i), now+int64(i), nil); err != nil {
+		if _, err := svc.UpsertScore(context.Background(), int64(2000+i), int64(100*i), now+int64(i), nil); err != nil {
 			t.Fatalf("UpsertScore #%d: %v", i, err)
 		}
 	}
@@ -112,7 +112,7 @@ func TestActivePeriodWritePathLeavesNoPermanentKey(t *testing.T) {
 	if diff := (before - 30*time.Minute) - mid; diff > time.Second || diff < -time.Second {
 		t.Fatalf("前置失败：FastForward(30m) 后 TTL %v → %v，未按预期递减", before, mid)
 	}
-	if err := svc.UpsertScore(context.Background(), 2000, 999, now+int64(5*time.Minute/time.Millisecond), nil); err != nil {
+	if _, err := svc.UpsertScore(context.Background(), 2000, 999, now+int64(5*time.Minute/time.Millisecond), nil); err != nil {
 		t.Fatalf("UpsertScore(重复写): %v", err)
 	}
 	if diff := mr.TTL(instKey) - before; diff > time.Second || diff < -time.Second {
