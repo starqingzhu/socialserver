@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"common/config"
 	commonrank "common/rank"
 	"common/rank/engine"
 	rediskeys "common/redis"
@@ -13,6 +14,35 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 )
+
+// TestRegisterFromBizIdSkipsUnknownGame 锁定「只恢复注册表内游戏」的规则（融合测试服
+// gameId=0 遗留数据刷 "game config manager not initialized" 告警的修复）：注册表非空时，
+// 未注册游戏（含 gameId=0）的 bizId 必须被拒，不得注册服务——否则 fillFiles 缺配置
+// 管理器刷告警，且服务永远路由不到流量。
+func TestRegisterFromBizIdSkipsUnknownGame(t *testing.T) {
+	registry := config.GetGameRegistry()
+	config.RegisterGame(&config.GameDefinition{GameId: 1})
+	t.Cleanup(func() { registry.Delete(1) })
+
+	m := &Manager{engineServices: make(map[string]*engine.Service)}
+	now := time.Now().UnixMilli()
+
+	// gameId=0 的遗留 bizId：注册表非空 → 拒绝，且不注册任何服务。
+	if m.registerFromBizId(context.Background(), "g0_balloon_1001", now) {
+		t.Fatalf("未注册游戏 gameId=0 的 bizId 不应被恢复")
+	}
+	if len(m.engineServices) != 0 {
+		t.Fatalf("未注册游戏的 bizId 不应注册任何服务，got %d", len(m.engineServices))
+	}
+
+	// 已注册游戏不受过滤影响：m.rdb=nil 时 LoadActivityTimes 返回 ok=false，按原路径自然返回 false。
+	if m.registerFromBizId(context.Background(), "g1_balloon_1001", now) {
+		t.Fatalf("Redis 无活动元数据时不应注册服务")
+	}
+	if len(m.engineServices) != 0 {
+		t.Fatalf("无元数据的 bizId 不应注册任何服务，got %d", len(m.engineServices))
+	}
+}
 
 // TestActivityStillOpen 覆盖 docs/rank_optimization.md 第 09 条的完备性论证表：
 // syncFromMongo 用它区分「MongoDB 缺失只是异步写被丢弃」（应修复）还是

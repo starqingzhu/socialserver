@@ -103,6 +103,11 @@ func (m *Manager) registerFromBizId(ctx context.Context, bizId string, now int64
 	if !ok {
 		return false
 	}
+	// 与 syncFromMongo 的文档过滤同规则：注册表非空时不为未注册游戏（含 gameId=0 的
+	// 遗留数据）恢复服务，否则 fillFiles 会因缺少配置管理器刷告警，且服务永远路由不到流量。
+	if !config.IsGameKnown(gameid.GameId(gameId)) {
+		return false
+	}
 
 	bizKey := NewGameBizKey(gameId, bizType, actID).String()
 
@@ -165,6 +170,11 @@ func (m *Manager) tryRecoverPeriodicFromRedis(ctx context.Context, roundBizId st
 	}
 	gameId, bizType, actID, _, ok := parseBizId(base)
 	if !ok {
+		return
+	}
+	// 与 syncFromMongo 的文档过滤同规则：注册表非空时不为未注册游戏（含 gameId=0 的
+	// 遗留数据）恢复周期服务，否则 fillFiles 会因缺少配置管理器刷告警，且服务永远路由不到流量。
+	if !config.IsGameKnown(gameid.GameId(gameId)) {
 		return
 	}
 
@@ -321,10 +331,16 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 	}
 	m.mu.RUnlock()
 
-	// 收集需要扫描的数据库：默认库（兼容历史数据）+ GameRegistry 中已注册游戏的库
+	// 收集需要扫描的数据库：GameRegistry 中已注册游戏的库。
+	// 注册表为空（未配置多游戏的单游戏模式）时额外扫描 gameId=0 的库以兼容历史数据；
+	// 注册表非空时 base+0 里只会是未注册游戏的遗留文档（见下方 IsGameKnown 过滤），
+	// 扫描出来也全部跳过，白做一次全表 Find。
 	dbSet := make(map[string]struct{})
-	dbSet[m.dao.DbNameForGameId(0)] = struct{}{}
-	if registry := config.GetGameRegistry(); registry != nil {
+	registry := config.GetGameRegistry()
+	if registry == nil || registry.IsEmpty() {
+		dbSet[m.dao.DbNameForGameId(0)] = struct{}{}
+	}
+	if registry != nil {
 		for _, def := range registry.All() {
 			dbSet[config.GameDatabaseName(def.GameId)] = struct{}{}
 		}
@@ -351,6 +367,12 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 		if bizType == "" {
 			// 输入校验（非兼容兜底）：配置文档必须有 bizType，缺失说明数据损坏，跳过以免污染注册表。
 			zaplog.LoggerSugar.Warnf("rank: syncFromMongo skip doc with empty bizType, bizKey=%s actID=%d", doc.BizKey, cfg.ActID)
+			continue
+		}
+		// 输入校验（非兼容兜底）：只恢复注册表内的游戏。gameId=0 等未注册游戏的文档
+		// （单游戏时代遗留数据）没有对应的配置管理器，fillFiles 会刷告警，且服务
+		// 永远路由不到流量（客户端查询都带已注册游戏的 gameId），跳过。
+		if !config.IsGameKnown(gameid.GameId(cfg.GameID)) {
 			continue
 		}
 
