@@ -7,9 +7,9 @@ import (
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	goredis "golib/redis"
-	"socialserver/internal/rank/engine"
 
 	"github.com/alicebob/miniredis/v2"
 )

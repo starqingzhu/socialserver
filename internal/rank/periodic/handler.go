@@ -12,11 +12,11 @@ import (
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	"golib/gpool"
 	goredis "golib/redis"
 	"golib/zaplog"
-	"socialserver/internal/rank/engine"
 )
 
 // ServiceRegistrar 由 Manager 实现并注入给 Handler，用于注册新轮次子服务。
@@ -25,6 +25,8 @@ type ServiceRegistrar interface {
 	RegisterRoundService(ctx context.Context, bizType, logicalKey string, cfg engine.Config) (*engine.Service, error)
 	ReplaceRoundService(ctx context.Context, bizType, logicalKey string, cfg engine.Config) (*engine.Service, error)
 	GetEngineServiceByKey(logicalKey string) *engine.Service
+	// PublishRankState 广播逻辑活动的配置与私有状态，让其他节点立即同步轮次。
+	PublishRankState(logicalKey string, cfg engine.Config, extra map[string]any)
 }
 
 // PeriodicMeta 存储在 Redis 中的周期活动元数据，用于在 MongoDB 数据不可用时从 Redis 恢复活动。
@@ -59,6 +61,20 @@ type Handler struct {
 	// 5s 陈旧窗口内读旧值无害（cycleMinutes 同步本就允许滞后）。
 	metaCache   map[string]metaCacheEntry
 	metaCacheMu sync.Mutex
+
+	// curRoundCache 缓存 RPC 读路径（ResolveCurrentRound / GetCurrentRoundInfo /
+	// resolveHistoricalRound）的当前轮号（P3）：每个排行列表请求原本都要一次 Redis GET。
+	// TickAll 仍直读 Redis（它要尽快感知其他节点的推进）；本地写入时主动失效。
+	curRoundCacheMu sync.Mutex
+	curRoundCache   map[string]curRoundCacheEntry
+}
+
+// curRoundCacheTTL 是 RPC 读路径当前轮号本地缓存的有效期。
+const curRoundCacheTTL = 2 * time.Second
+
+type curRoundCacheEntry struct {
+	round  int32
+	expiry time.Time
 }
 
 // metaCacheTTL 是 TickAll 读取周期元数据的本地缓存有效期。
@@ -130,6 +146,7 @@ func (h *Handler) RemoveState(logicalKey string) {
 		_, _ = h.rdb.Del(curRoundRedisKey(logicalKey))
 		_, _ = h.rdb.Del(periodicMetaRedisKey(logicalKey))
 	}
+	h.invalidateCurRoundCache(logicalKey)
 }
 
 // Clear 清空所有状态（用于关闭时清理），并 Stop() 所有仍在等待的延迟清理 timer，
@@ -143,6 +160,9 @@ func (h *Handler) Clear() {
 	h.metaCacheMu.Lock()
 	h.metaCache = nil
 	h.metaCacheMu.Unlock()
+	h.curRoundCacheMu.Lock()
+	h.curRoundCache = nil
+	h.curRoundCacheMu.Unlock()
 	for _, t := range timers {
 		t.Stop()
 	}
@@ -169,10 +189,12 @@ func (h *Handler) untrackTimer(t *time.Timer) {
 
 // Register 注册周期排行榜活动：创建第一轮子服务并持久化状态。
 // 使用 Redis 分布式锁防止多节点并发注册同一活动。
-func (h *Handler) Register(ctx context.Context, bizType, logicalKey string, cfg engine.Config, cycleMinutes int32) error {
+// 返回 created=true 表示本节点持有注册锁并真正创建了活动（调用方据此广播创建事件，
+// 避免未持锁节点广播无 Extra 的文档，让其他节点误判为一次性榜）。
+func (h *Handler) Register(ctx context.Context, bizType, logicalKey string, cfg engine.Config, cycleMinutes int32) (bool, error) {
 	// BUG4: 在入口处校验，防止 CycleMinutes=0 导致无限循环推进轮次
 	if cycleMinutes <= 0 {
-		return fmt.Errorf("register periodic: cycleMinutes must be > 0, got %d", cycleMinutes)
+		return false, fmt.Errorf("register periodic: cycleMinutes must be > 0, got %d", cycleMinutes)
 	}
 
 	// 快速路径（内存检查）
@@ -180,38 +202,42 @@ func (h *Handler) Register(ctx context.Context, bizType, logicalKey string, cfg 
 	_, alreadyExists := h.states[logicalKey]
 	h.mu.RUnlock()
 	if alreadyExists {
-		return nil
+		return false, nil
 	}
 
 	// 多节点分布式锁：防止两个节点同时注册同一活动
 	registerLock := rediskeys.GetRankPeriodicRegisterKey(logicalKey)
-	locked, lockErr := h.rdb.SetNX(registerLock, "1", 30*time.Second)
+	locked, lockErr := h.setNX(registerLock, 30*time.Second)
 	if lockErr != nil || !locked {
 		// 其他节点正在注册，syncFromMongo 会在 30s 内同步状态到本节点
 		zaplog.LoggerSugar.Infof("rank periodic: register lock not acquired logicalKey=%s, will sync via mongo", logicalKey)
-		return nil
+		return false, nil
 	}
 
 	state, err := NewPeriodicState(cfg.GameID, bizType, cfg.ActID, cycleMinutes, cfg.OpenTime, cfg.CloseTime)
 	if err != nil {
-		return fmt.Errorf("register periodic: %w", err)
+		return false, fmt.Errorf("register periodic: %w", err)
 	}
 
+	roundOpen, roundClose := state.GetRoundWindow()
 	roundCfg := cfg
-	roundCfg.OpenTime = state.RoundOpenTime
-	roundCfg.CloseTime = state.RoundCloseTime
-	roundCfg.GameEndTime = state.RoundCloseTime
-	roundCfg.RoundIndex = state.GetCurrentRound()
+	roundCfg.OpenTime = roundOpen
+	roundCfg.CloseTime = roundClose
+	roundCfg.GameEndTime = roundClose
+	roundCfg.Scope = RoundScope(state.GetCurrentRound())
 
+	if h.registry == nil {
+		return false, fmt.Errorf("register periodic: registry is nil")
+	}
 	if _, err := h.registry.RegisterRoundService(ctx, bizType, logicalKey, roundCfg); err != nil {
-		return fmt.Errorf("register periodic round%d: %w", state.GetCurrentRound(), err)
+		return false, fmt.Errorf("register periodic round%d: %w", state.GetCurrentRound(), err)
 	}
 
 	// 写锁下二次检查，防止并发写覆盖（BUG5）
 	h.mu.Lock()
 	if _, alreadyExists := h.states[logicalKey]; alreadyExists {
 		h.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	h.states[logicalKey] = state
 	h.mu.Unlock()
@@ -223,14 +249,16 @@ func (h *Handler) Register(ctx context.Context, bizType, logicalKey string, cfg 
 
 	if h.dao != nil {
 		overallCfg := cfg
-		overallCfg.RoundIndex = 0
-		if err := h.dao.SaveRankConfigWithPeriodic(logicalKey, overallCfg, state.ToSavedState()); err != nil {
+		overallCfg.Scope = ""
+		saved := state.ToSavedState()
+		setFields, maxFields := saved.ExtraMonotonicFields()
+		if err := h.dao.SaveRankConfigWithMonotonicExtra(logicalKey, overallCfg, setFields, maxFields); err != nil {
 			zaplog.LoggerSugar.Errorf("rank periodic: save config+state logicalKey=%s: %v", logicalKey, err)
 		}
 	}
 	zaplog.LoggerSugar.Infof("rank periodic: registered bizType=%s actID=%d cycleMinutes=%d round=%d [%d, %d)",
-		bizType, cfg.ActID, cycleMinutes, state.GetCurrentRound(), state.RoundOpenTime, state.RoundCloseTime)
-	return nil
+		bizType, cfg.ActID, cycleMinutes, state.GetCurrentRound(), roundOpen, roundClose)
+	return true, nil
 }
 
 // TickAll 在每次 tick 时检查所有周期活动，必要时推进轮次。
@@ -245,24 +273,84 @@ func (h *Handler) TickAll(ctx context.Context, now int64) {
 	for _, state := range states {
 		// 同步周期：若 Redis meta 中的周期与本地不同，更新本地（用于未来轮次计算）。
 		// 走 5s 本地缓存：本检查每 tick 每活动跑一次，meta 本身只在配置变更时变化。
-		if meta, ok := h.getPeriodicMetaCached(state.StateLogicalKey()); ok && meta.CycleMinutes > 0 && meta.CycleMinutes != state.CycleMinutes {
-			state.CycleMinutes = meta.CycleMinutes
+		if meta, ok := h.getPeriodicMetaCached(state.StateLogicalKey()); ok {
+			if meta.CycleMinutes > 0 && meta.CycleMinutes != state.GetCycleMinutes() {
+				state.setCycleMinutes(meta.CycleMinutes)
+			}
+			// 其他节点（GM 改配置 / 推进节点）写入的最总时间窗口同步到本地，保证轮次计算一致。
+			if curOpen, curClose := state.GetTotalTimes(); meta.TotalOpenTime > 0 && meta.TotalCloseTime > 0 &&
+				(meta.TotalOpenTime != curOpen || meta.TotalCloseTime != curClose) {
+				state.ApplyTotalTimes(&meta.TotalOpenTime, &meta.TotalCloseTime, nil)
+			}
 		}
 
 		if !state.isRoundExpired(now) {
 			continue
 		}
 
-		// 若 Redis 已反映更新的轮次，直接同步本地状态，避免全节点抢锁
+		// 若 Redis 已反映更新的轮次，同步本地状态并替换落后的本地服务，避免全节点抢锁
 		logicalKey := state.StateLogicalKey()
 		redisRound := h.readCurRoundFromRedis(logicalKey)
 		if redisRound > state.GetCurrentRound() {
-			state.advanceToRound(redisRound)
+			h.syncToRedisRound(ctx, state, redisRound)
 			continue
 		}
 
 		h.advanceRound(ctx, state, now)
 	}
+}
+
+// syncToRedisRound 把本地落后的 state 与服务同步到 Redis 中的最新轮次。
+// 推进节点在写 curRound 之前已把新一轮窗口写入 periodic_meta，这里直接用该窗口，
+// 避免落后节点按本地旧窗口重算导致时间不一致；随后替换本地 engine.Service，
+// 否则本节点的写入/查询仍指向旧轮（旧 CloseTime 会误报 ErrInstanceClosed）。
+func (h *Handler) syncToRedisRound(ctx context.Context, state *PeriodicState, redisRound int32) {
+	if h.registry == nil {
+		return
+	}
+	logicalKey := state.StateLogicalKey()
+	meta, metaOK := h.GetPeriodicMetaFromRedis(logicalKey)
+	if metaOK && meta.RoundOpenTime > 0 && meta.RoundCloseTime > meta.RoundOpenTime {
+		state.AdvanceToRoundWindow(redisRound, meta.RoundOpenTime, meta.RoundCloseTime)
+	} else {
+		state.advanceToRound(redisRound)
+	}
+	h.invalidateCurRoundCache(logicalKey)
+
+	svc := h.registry.GetEngineServiceByKey(logicalKey)
+	if svc == nil {
+		return
+	}
+	curRound, isRound := ParseRoundScope(svc.GetConfig().Scope)
+	if !isRound {
+		return
+	}
+	if curRound >= redisRound {
+		return
+	}
+	open, close := state.GetRoundWindow()
+	if open <= 0 || close <= open {
+		return
+	}
+	roundCfg := svc.GetConfig()
+	roundCfg.OpenTime = open
+	roundCfg.CloseTime = close
+	roundCfg.GameEndTime = close
+	roundCfg.Scope = RoundScope(redisRound)
+	roundCfg.CreateTime = 0
+	newSvc, err := h.registry.ReplaceRoundService(ctx, state.BizType, logicalKey, roundCfg)
+	if err != nil {
+		zaplog.LoggerSugar.Warnf("rank periodic: syncToRedisRound replace logicalKey=%s round=%d err=%v",
+			logicalKey, redisRound, err)
+		return
+	}
+	if newSvc != nil {
+		local := newSvc
+		if err := submitWarmUp(ctx, local); err != nil {
+			zaplog.LoggerSugar.Warnf("rank periodic: syncToRedisRound warmup submit failed logicalKey=%s: %v", logicalKey, err)
+		}
+	}
+	zaplog.LoggerSugar.Infof("rank periodic: synced local service logicalKey=%s round=%d→%d", logicalKey, curRound, redisRound)
 }
 
 // advanceRound 结算当前轮，若活动未结束则推进到 now 所在轮（可能跨越多个被跳过的轮次）。
@@ -274,6 +362,9 @@ func (h *Handler) TickAll(ctx context.Context, now int64) {
 //   - BUG1: 先 ReplaceRoundService 成功后再调用 advanceToRound()，
 //     注册失败时 state 保持不变，无脏状态。
 func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now int64) {
+	if h.registry == nil {
+		return
+	}
 	logicalKey := state.StateLogicalKey()
 	currentRound := state.GetCurrentRound()
 
@@ -292,7 +383,7 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 	}
 
 	advanceLock := rediskeys.GetRankPeriodicAdvanceKey(logicalKey, currentRound)
-	locked, err := h.rdb.SetNX(advanceLock, "1", lockTTL)
+	locked, err := h.setNX(advanceLock, lockTTL)
 	if err != nil || !locked {
 		return
 	}
@@ -320,7 +411,7 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 	// BUG2: 只有结算成功才安排清理
 	if settleOK {
 		h.setSettledTTLForRound(svc, state, currentRound)
-		cleanDelay := time.Duration(cycleDurationMs(state.CycleMinutes)) * time.Millisecond
+		cleanDelay := time.Duration(cycleDurationMs(state.GetCycleMinutes())) * time.Millisecond
 		svcToClean := svc
 		// 用 atomic.Pointer 传递自引用：回调 goroutine 可能在 AfterFunc 返回（完成赋值）前
 		// 就开始执行，直接闭包捕获 timer 变量是数据竞争（与 handler_timer_test 同一模式）。
@@ -343,12 +434,13 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 	// state 落后墙钟多轮时一跳到位，而不是每 tick 只走一轮。
 	nextRound := state.nextAdvanceRound(now)
 	cycleChanged := false
-	newCycle := state.CycleMinutes
+	curCycle := state.GetCycleMinutes()
+	newCycle := curCycle
 
 	// 动态更新 cycleMinutes：读取配置文件，如果不同则更新。
 	// 本轮仍保持原周期运行；下一轮的窗口会使用新值。
 	if h.cycleProvider != nil {
-		if nc, ok := h.cycleProvider(state.GameID, state.BizType); ok && nc > 0 && nc != state.CycleMinutes {
+		if nc, ok := h.cycleProvider(state.GameID, state.BizType); ok && nc > 0 && nc != curCycle {
 			newCycle = nc
 			cycleChanged = true
 			// 周期变更后，下一轮必须紧接当前轮（currentRound+1），避免：
@@ -356,23 +448,25 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 			// 2) 周期变短时 nextAdvanceRound 跳到远超 currentRound+1 的轮次，而该轮开始时间可能还在未来
 			nextRound = state.GetCurrentRound() + 1
 			zaplog.LoggerSugar.Infof("rank periodic: cycleMinutes will update logicalKey=%s nextRound=%d old=%d new=%d",
-				logicalKey, nextRound, state.CycleMinutes, newCycle)
+				logicalKey, nextRound, curCycle, newCycle)
 		}
 	}
 
+	totalOpen, totalClose := state.GetTotalTimes()
 	var nextOpen, nextClose int64
 	if cycleChanged {
 		// 周期变更时不能依赖 computeRoundWindow（它读取 state.CycleMinutes，而我们要先注册成功再改），
 		// 直接手动计算：下一轮紧接当前轮结束时间，时长为新周期。
-		nextOpen = state.RoundCloseTime
-		nextClose = state.RoundCloseTime + int64(newCycle)*60*1000
-		if nextClose > state.TotalCloseTime {
-			nextClose = state.TotalCloseTime
+		_, curRoundClose := state.GetRoundWindow()
+		nextOpen = curRoundClose
+		nextClose = curRoundClose + int64(newCycle)*60*1000
+		if nextClose > totalClose {
+			nextClose = totalClose
 		}
 	} else {
 		nextOpen, nextClose = state.computeRoundWindow(nextRound)
 	}
-	if nextOpen >= state.TotalCloseTime {
+	if nextOpen >= totalClose {
 		zaplog.LoggerSugar.Infof("rank periodic: no more rounds logicalKey=%s", logicalKey)
 		return
 	}
@@ -382,7 +476,7 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 	nextCfg.OpenTime = nextOpen
 	nextCfg.CloseTime = nextClose
 	nextCfg.GameEndTime = nextClose
-	nextCfg.RoundIndex = nextRound
+	nextCfg.Scope = RoundScope(nextRound)
 	nextCfg.CreateTime = 0
 
 	// BUG1: 注册成功后才推进 state，失败时 state 保持在 currentRound
@@ -394,33 +488,67 @@ func (h *Handler) advanceRound(ctx context.Context, state *PeriodicState, now in
 
 	// ReplaceRoundService 成功后才正式更新周期并持久化，避免中间失败留下不一致状态。
 	if cycleChanged {
-		state.CycleMinutes = newCycle
+		state.setCycleMinutes(newCycle)
 	}
 	state.advanceToRound(nextRound)
 
+	// 先同步 meta（含新一轮窗口），再写 curRound：其他节点看到新轮次时窗口已就绪。
+	h.setPeriodicMetaInRedis(logicalKey, state)
 	// 将新 currentRound 写入 Redis，使其他节点无需等待 syncFromMongo 即可读到最新轮次
 	h.setCurRoundInRedis(logicalKey, nextRound)
 
 	if newSvc := h.registry.GetEngineServiceByKey(logicalKey); newSvc != nil {
 		svc := newSvc
 		// 单点 WarmUp 可丢弃：池满时由后续懒加载兜底，替代原局部 warmupSem（改由全局池统一约束）。
-		if err := gpool.Global.Submit(func() { svc.WarmUp(ctx) }); err != nil {
+		if err := submitWarmUp(ctx, svc); err != nil {
 			zaplog.LoggerSugar.Warnf("rank periodic: warmup submit failed logicalKey=%s: %v", logicalKey, err)
 		}
 	}
 
 	if h.dao != nil {
-		if err := h.dao.SavePeriodicState(logicalKey, state.ToSavedState()); err != nil {
+		saved := state.ToSavedState()
+		setFields, maxFields := saved.ExtraMonotonicFields()
+		if err := h.dao.UpdateRankConfigExtraMonotonic(logicalKey, setFields, maxFields); err != nil {
 			zaplog.LoggerSugar.Errorf("rank periodic: save state logicalKey=%s: %v", logicalKey, err)
 		}
 	}
-	// 周期变更后同步更新 Redis meta，使降级恢复路径也能拿到新周期
-	if cycleChanged {
-		h.setPeriodicMetaInRedis(logicalKey, state)
+	// 广播推进后的逻辑配置 + 状态：其他节点收到后立即替换落后的本地服务，
+	// 不必等 5 分钟一次的 syncFromMongo 或下一轮 30s 的 syncFromRedis。
+	if h.registry != nil {
+		logicalCfg := engine.Config{
+			GameID:    state.GameID,
+			BizType:   state.BizType,
+			ActID:     state.ActID,
+			OpenTime:  totalOpen,
+			CloseTime: totalClose,
+		}
+		h.registry.PublishRankState(logicalKey, logicalCfg, state.ToSavedState().ToExtra())
 	}
 
 	zaplog.LoggerSugar.Infof("rank periodic: advanced to round=%d from=%d logicalKey=%s [%d, %d)",
 		nextRound, currentRound, logicalKey, nextOpen, nextClose)
+}
+
+// setNX 封装分布式锁的 SETNX 获取：rdb 未初始化（单测降级场景）时返回 (false, nil)，
+// 由调用方按「未抢到锁」处理，避免空指针 panic。
+func (h *Handler) setNX(key string, ttl time.Duration) (bool, error) {
+	if h == nil || h.rdb == nil {
+		return false, nil
+	}
+	return h.rdb.SetNX(key, "1", ttl)
+}
+
+// submitWarmUp 把 svc.WarmUp 提交到全局协程池；池未初始化或已满/关闭时退化为同步执行，
+// 保证单测环境（gpool.Global == nil）和多节点下轮次切换后仍能完成预热。
+func submitWarmUp(ctx context.Context, svc *engine.Service) error {
+	if svc == nil {
+		return nil
+	}
+	if gpool.Global == nil {
+		svc.WarmUp(ctx)
+		return nil
+	}
+	return gpool.Global.Submit(func() { svc.WarmUp(ctx) })
 }
 
 // setSettledTTLForRound 对历史轮次的 Redis 结算快照键设置 TTL（2 周）。
@@ -448,12 +576,14 @@ func (h *Handler) resolveHistoricalRound(logicalKey, bizType string, actID, roun
 	if round > 0 {
 		return round, nil
 	}
-	if r := h.readCurRoundFromRedis(logicalKey); r > 0 {
+	if r := h.readCurRoundCached(logicalKey); r > 0 {
 		return r, nil
 	}
 	if h.dao != nil {
-		if doc, ok, err := h.dao.LoadRankConfig(logicalKey); err == nil && ok && doc.Periodic != nil && doc.Periodic.CurrentRound > 0 {
-			return doc.Periodic.CurrentRound, nil
+		if doc, ok, err := h.dao.LoadRankConfig(logicalKey); err == nil && ok {
+			if saved, has := SavedStateFromExtra(doc.Extra); has && saved.CurrentRound > 0 {
+				return saved.CurrentRound, nil
+			}
 		}
 	}
 	if state := h.GetState(logicalKey); state != nil {
@@ -706,10 +836,11 @@ func (h *Handler) GetRoundInfos(state *PeriodicState) (currentRound int32, round
 	currentRound = state.GetCurrentRound()
 
 	nowMs := time.Now().UnixMilli()
+	_, totalClose := state.GetTotalTimes()
 	rounds = make([]RoundInfo, 0, currentRound)
 	for r := int32(1); r <= currentRound; r++ {
 		open, close := state.computeRoundWindow(r)
-		if open >= state.TotalCloseTime {
+		if open >= totalClose {
 			break
 		}
 		settled := r < currentRound || (r == currentRound && close <= nowMs)
@@ -730,7 +861,7 @@ func (h *Handler) ResolveCurrentRound(state *PeriodicState) int32 {
 		return 1
 	}
 	logicalKey := state.StateLogicalKey()
-	curRound := h.readCurRoundFromRedis(logicalKey)
+	curRound := h.readCurRoundCached(logicalKey)
 	if local := state.GetCurrentRound(); local > curRound {
 		curRound = local
 	}
@@ -742,7 +873,7 @@ func (h *Handler) ResolveCurrentRound(state *PeriodicState) int32 {
 func (h *Handler) GetCurrentRoundInfo(state *PeriodicState) (RoundInfo, error) {
 	logicalKey := state.StateLogicalKey()
 
-	curRound := h.readCurRoundFromRedis(logicalKey)
+	curRound := h.readCurRoundCached(logicalKey)
 	if local := state.GetCurrentRound(); local > curRound {
 		curRound = local // 本地值更新时以本地为准（Redis 写入可能短暂滞后）
 	}
@@ -777,6 +908,37 @@ func (h *Handler) setCurRoundInRedis(logicalKey string, round int32) {
 	if err := h.rdb.Set(curRoundRedisKey(logicalKey), strconv.FormatInt(int64(round), 10)); err != nil {
 		zaplog.LoggerSugar.Warnf("rank periodic: set cur_round redis key logicalKey=%s: %v", logicalKey, err)
 	}
+	h.invalidateCurRoundCache(logicalKey)
+}
+
+// readCurRoundCached 是 RPC 读路径使用的当前轮号读取：短 TTL 内复用本地缓存（P3）。
+func (h *Handler) readCurRoundCached(logicalKey string) int32 {
+	if h.rdb == nil {
+		return 0
+	}
+	now := time.Now()
+	h.curRoundCacheMu.Lock()
+	if e, ok := h.curRoundCache[logicalKey]; ok && now.Before(e.expiry) {
+		h.curRoundCacheMu.Unlock()
+		return e.round
+	}
+	h.curRoundCacheMu.Unlock()
+
+	round := h.readCurRoundFromRedis(logicalKey)
+	h.curRoundCacheMu.Lock()
+	if h.curRoundCache == nil {
+		h.curRoundCache = make(map[string]curRoundCacheEntry)
+	}
+	h.curRoundCache[logicalKey] = curRoundCacheEntry{round: round, expiry: now.Add(curRoundCacheTTL)}
+	h.curRoundCacheMu.Unlock()
+	return round
+}
+
+// invalidateCurRoundCache 清除指定 logicalKey 的当前轮号缓存。
+func (h *Handler) invalidateCurRoundCache(logicalKey string) {
+	h.curRoundCacheMu.Lock()
+	delete(h.curRoundCache, logicalKey)
+	h.curRoundCacheMu.Unlock()
 }
 
 // readCurRoundFromRedis 从 Redis 读取当前轮号；失败或不存在时返回 0。
@@ -804,7 +966,7 @@ func (h *Handler) CleanupHistoricalRounds(state *PeriodicState) {
 		return
 	}
 	const batchSize = 100
-	start := state.lastCleanedRound + 1
+	start := state.GetLastCleanedRound() + 1
 	if start < 1 {
 		start = 1
 	}
@@ -820,7 +982,7 @@ func (h *Handler) CleanupHistoricalRounds(state *PeriodicState) {
 		store := engine.NewStore(h.rdb, h.dao, bizId, nil)
 		store.CleanupLiveData(nil)
 	}
-	state.lastCleanedRound = end - 1
+	state.setLastCleanedRound(end - 1)
 	zaplog.LoggerSugar.Infof("rank periodic: cleaned historical rounds %d-%d, logicalKey=%s, curRound=%d",
 		start, end-1, state.StateLogicalKey(), curRound)
 }
@@ -842,14 +1004,37 @@ func (h *Handler) setPeriodicMetaInRedis(logicalKey string, state *PeriodicState
 	if h.rdb == nil {
 		return
 	}
-	val := fmt.Sprintf("%d,%d,%d,%d,%d,%d", state.TotalOpenTime, state.TotalCloseTime, state.CycleMinutes, state.BaseCycleMinutes, state.RoundOpenTime, state.RoundCloseTime)
+	cycleMinutes, roundOpen, roundClose := state.SnapshotWindow()
+	totalOpen, totalClose := state.GetTotalTimes()
+	val := fmt.Sprintf("%d,%d,%d,%d,%d,%d", totalOpen, totalClose, cycleMinutes, state.BaseCycleMinutes, roundOpen, roundClose)
 	if err := h.rdb.Set(periodicMetaRedisKey(logicalKey), val); err != nil {
 		zaplog.LoggerSugar.Warnf("rank periodic: set periodic_meta redis key logicalKey=%s: %v", logicalKey, err)
 	}
+	h.metaCacheMu.Lock()
+	delete(h.metaCache, logicalKey)
+	h.metaCacheMu.Unlock()
+}
+
+// InvalidateMetaCache 清除指定 logicalKey 的周期元数据本地缓存（收到其他节点广播时调用）。
+func (h *Handler) InvalidateMetaCache(logicalKey string) {
+	h.metaCacheMu.Lock()
+	delete(h.metaCache, logicalKey)
+	h.metaCacheMu.Unlock()
+}
+
+// SyncMeta 把本地 state 的最新总时间/当前轮窗口写回 Redis meta，并失效本地 meta 缓存。
+// 供 GM 更新配置（UpdateService）等不经过 advanceRound 的状态变更路径调用。
+func (h *Handler) SyncMeta(logicalKey string) {
+	state := h.GetState(logicalKey)
+	if state == nil {
+		return
+	}
+	h.setPeriodicMetaInRedis(logicalKey, state)
 }
 
 // GetPeriodicMetaFromRedis 从 Redis 读取周期活动元数据；不存在或解析失败时返回 (PeriodicMeta{}, false)。
-// 兼容旧格式 3/4 字段，新格式 6 字段可携带当前轮窗口。
+// 只接受 6 字段格式（TotalOpenTime,TotalCloseTime,CycleMinutes,BaseCycleMinutes,RoundOpenTime,RoundCloseTime）；
+// 旧版 3/4 字段格式的兼容已删除（生产无旧格式数据）。
 func (h *Handler) GetPeriodicMetaFromRedis(logicalKey string) (PeriodicMeta, bool) {
 	if h.rdb == nil {
 		return PeriodicMeta{}, false
@@ -859,38 +1044,24 @@ func (h *Handler) GetPeriodicMetaFromRedis(logicalKey string) (PeriodicMeta, boo
 		return PeriodicMeta{}, false
 	}
 	parts := strings.Split(val, ",")
-	if len(parts) != 3 && len(parts) != 4 && len(parts) != 6 {
+	if len(parts) != 6 {
 		return PeriodicMeta{}, false
 	}
 	totalOpen, err1 := strconv.ParseInt(parts[0], 10, 64)
 	totalClose, err2 := strconv.ParseInt(parts[1], 10, 64)
 	cycleMin, err3 := strconv.ParseInt(parts[2], 10, 32)
-	if err1 != nil || err2 != nil || err3 != nil {
+	baseCycleMin, err4 := strconv.ParseInt(parts[3], 10, 32)
+	roundOpen, err5 := strconv.ParseInt(parts[4], 10, 64)
+	roundClose, err6 := strconv.ParseInt(parts[5], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil || err6 != nil {
 		return PeriodicMeta{}, false
 	}
-	meta := PeriodicMeta{
-		TotalOpenTime:  totalOpen,
-		TotalCloseTime: totalClose,
-		CycleMinutes:   int32(cycleMin),
-	}
-	// 4 字段格式：BaseCycleMinutes
-	if len(parts) >= 4 {
-		if baseCycleMin, err := strconv.ParseInt(parts[3], 10, 32); err == nil {
-			meta.BaseCycleMinutes = int32(baseCycleMin)
-		}
-	}
-	// 6 字段格式：携带当前轮窗口
-	if len(parts) >= 6 {
-		if roundOpen, err := strconv.ParseInt(parts[4], 10, 64); err == nil {
-			meta.RoundOpenTime = roundOpen
-		}
-		if roundClose, err := strconv.ParseInt(parts[5], 10, 64); err == nil {
-			meta.RoundCloseTime = roundClose
-		}
-	}
-	// BaseCycleMinutes 缺失时退化为 CycleMinutes
-	if meta.BaseCycleMinutes == 0 {
-		meta.BaseCycleMinutes = meta.CycleMinutes
-	}
-	return meta, true
+	return PeriodicMeta{
+		TotalOpenTime:    totalOpen,
+		TotalCloseTime:   totalClose,
+		CycleMinutes:     int32(cycleMin),
+		BaseCycleMinutes: int32(baseCycleMin),
+		RoundOpenTime:    roundOpen,
+		RoundCloseTime:   roundClose,
+	}, true
 }

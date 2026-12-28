@@ -33,4 +33,3 @@ func TestParseRegistryMemberInvalid(t *testing.T) {
 		}
 	}
 }
-

@@ -4,72 +4,121 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"common/configmgr"
 	cfgtypes "common/configmgr/types"
 	"common/gameid"
+	"common/rank/engine"
+	robotpkg "common/rank/engine/robot"
 	"golib/zaplog"
-	"socialserver/internal/rank/engine"
 )
 
-func LoadRobotTiers(gameId gameid.GameId, bizType BizType) []engine.RobotTierCfg {
+// parsedConfigCache 缓存「ConfigFile 指针 → 解析结果」（P10）。
+// configmgr 每次热加载都会生成新的 *ConfigFile，因此指针不同即代表配置已更新；
+// 指针相同则解析结果必然一致。refreshServiceConfigs 每 30s 对每个服务重解析一次，
+// 缓存命中后只剩一次 map 查找。
+type parsedConfigCache struct {
+	mu      sync.RWMutex
+	entries map[string]parsedConfigEntry
+}
+
+type parsedConfigEntry struct {
+	cf    *configmgr.ConfigFile
+	value interface{}
+}
+
+var configParseCache = &parsedConfigCache{entries: make(map[string]parsedConfigEntry)}
+
+func (c *parsedConfigCache) getOrParse(key string, cf *configmgr.ConfigFile, parse func() interface{}) interface{} {
+	c.mu.RLock()
+	if e, ok := c.entries[key]; ok && e.cf == cf {
+		c.mu.RUnlock()
+		return e.value
+	}
+	c.mu.RUnlock()
+	val := parse()
+	c.mu.Lock()
+	c.entries[key] = parsedConfigEntry{cf: cf, value: val}
+	c.mu.Unlock()
+	return val
+}
+
+// ClearConfigParseCache 清空解析缓存（测试用）。
+func ClearConfigParseCache() {
+	configParseCache.mu.Lock()
+	configParseCache.entries = make(map[string]parsedConfigEntry)
+	configParseCache.mu.Unlock()
+}
+
+func LoadRobotTiers(gameId gameid.GameId, bizType BizType) []robotpkg.Tier {
 	cf, err := configmgr.GetGameConfigByFileName(gameId, "RobotRank")
 	if err != nil {
 		zaplog.LoggerSugar.Warnf("rank: load RobotRank config for gameId=%d: %v", gameId, err)
 		return nil
 	}
 
-	var tiers []engine.RobotTierCfg
-	for _, item := range cf.GetData() {
-		cfg, ok := item.(cfgtypes.RobotRankConfig)
-		if !ok {
-			continue
-		}
-		if cfg.BizType != string(bizType) {
-			continue
-		}
+	key := fmt.Sprintf("tiers:%d:%s", gameId, bizType)
+	val := configParseCache.getOrParse(key, cf, func() interface{} {
+		var tiers []robotpkg.Tier
+		for _, item := range cf.GetData() {
+			cfg, ok := item.(cfgtypes.RobotRankConfig)
+			if !ok {
+				continue
+			}
+			if cfg.BizType != string(bizType) {
+				continue
+			}
 
-		defaultMin, defaultMax := parseRange(cfg.DefaultTokenRange)
-		growMin, growMax := parseRange(cfg.GrowTokenRange)
+			defaultMin, defaultMax := parseRange(cfg.DefaultTokenRange)
+			growMin, growMax := parseRange(cfg.GrowTokenRange)
 
-		tiers = append(tiers, engine.RobotTierCfg{
-			TierID:             cfg.Id,
-			Num:                cfg.Num,
-			DefaultTokenMin:    defaultMin,
-			DefaultTokenMax:    defaultMax,
-			GrowTokenCdMs:      int64(cfg.GrowTokenCd) * 1000,
-			GrowTokenMinBps:    growMin,
-			GrowTokenMaxBps:    growMax,
-			MaxToken:           int64(cfg.MaxToken),
-			MaxDifferenceToken: int64(cfg.MaxDifferenceToken),
-			LockTokenTimeMs:    int64(cfg.LockTokenTime) * 1000,
-			OvertakeTimeMs:     int64(cfg.OvertakeTime) * 1000,
-			OvertakeIntervalMs: int64(cfg.OvertakeInterval) * 1000,
-		})
-	}
+			tiers = append(tiers, robotpkg.Tier{
+				TierID:             cfg.Id,
+				Num:                cfg.Num,
+				DefaultTokenMin:    defaultMin,
+				DefaultTokenMax:    defaultMax,
+				GrowTokenCdMs:      int64(cfg.GrowTokenCd) * 1000,
+				GrowTokenMinBps:    growMin,
+				GrowTokenMaxBps:    growMax,
+				MaxToken:           int64(cfg.MaxToken),
+				MaxDifferenceToken: int64(cfg.MaxDifferenceToken),
+				LockTokenTimeMs:    int64(cfg.LockTokenTime) * 1000,
+				OvertakeTimeMs:     int64(cfg.OvertakeTime) * 1000,
+				OvertakeIntervalMs: int64(cfg.OvertakeInterval) * 1000,
+			})
+		}
+		return tiers
+	})
+	tiers, _ := val.([]robotpkg.Tier)
 	return tiers
 }
 
-func LoadRobotInfos(gameId gameid.GameId) []engine.RobotInfoEntry {
+func LoadRobotInfos(gameId gameid.GameId) []robotpkg.Info {
 	cf, err := configmgr.GetGameConfigByFileName(gameId, "RobotName")
 	if err != nil {
 		zaplog.LoggerSugar.Warnf("rank: load RobotName config for gameId=%d: %v", gameId, err)
 		return nil
 	}
 
-	var infos []engine.RobotInfoEntry
-	for _, item := range cf.GetData() {
-		cfg, ok := item.(cfgtypes.RobotNameConfig)
-		if !ok {
-			continue
+	key := fmt.Sprintf("infos:%d", gameId)
+	val := configParseCache.getOrParse(key, cf, func() interface{} {
+		var infos []robotpkg.Info
+		for _, item := range cf.GetData() {
+			cfg, ok := item.(cfgtypes.RobotNameConfig)
+			if !ok {
+				continue
+			}
+			infos = append(infos, robotpkg.Info{
+				InfoID: int64(cfg.Id),
+				Name:   cfg.Name,
+				Avatar: cfg.Avatar,
+				Frame:  cfg.Frame,
+			})
 		}
-		infos = append(infos, engine.RobotInfoEntry{
-			InfoID: int64(cfg.Id),
-			Name:   cfg.Name,
-			Avatar: cfg.Avatar,
-			Frame:  cfg.Frame,
-		})
-	}
+		return infos
+	})
+	infos, _ := val.([]robotpkg.Info)
 	return infos
 }
 
@@ -98,7 +147,7 @@ func parseRange(s string) (int64, int64) {
 	return a, b
 }
 
-func LoadRobotConfig(gameId gameid.GameId, bizType BizType) ([]engine.RobotTierCfg, []engine.RobotInfoEntry) {
+func LoadRobotConfig(gameId gameid.GameId, bizType BizType) ([]robotpkg.Tier, []robotpkg.Info) {
 	tiers := LoadRobotTiers(gameId, bizType)
 	if len(tiers) == 0 {
 		return nil, nil
@@ -126,8 +175,11 @@ func FillConfigFromFiles(gameId gameid.GameId, bizType BizType, cfg *engine.Conf
 	cfg.OpenToken = int64(base.BalloonRankOpenToken)
 
 	tiers, infos := LoadRobotConfig(gameId, bizType)
-	cfg.RobotTiers = tiers
-	cfg.RobotInfos = infos
+	if len(tiers) > 0 && len(infos) > 0 {
+		cfg.FillerConfig = robotpkg.NewConfig(tiers, infos)
+	} else {
+		cfg.FillerConfig = nil
+	}
 
 	return nil
 }
@@ -137,16 +189,25 @@ func loadRankBase(gameId gameid.GameId, bizType BizType) (*cfgtypes.RankBaseConf
 	if err != nil {
 		return nil, fmt.Errorf("load RankBase config for gameId=%d: %w", gameId, err)
 	}
-	for _, item := range cf.GetData() {
-		cfg, ok := item.(cfgtypes.RankBaseConfig)
-		if !ok {
-			continue
+	key := fmt.Sprintf("base:%d:%s", gameId, bizType)
+	val := configParseCache.getOrParse(key, cf, func() interface{} {
+		for _, item := range cf.GetData() {
+			cfg, ok := item.(cfgtypes.RankBaseConfig)
+			if !ok {
+				continue
+			}
+			if cfg.BizType == string(bizType) {
+				c := cfg
+				return &c
+			}
 		}
-		if cfg.BizType == string(bizType) {
-			return &cfg, nil
-		}
+		return (*cfgtypes.RankBaseConfig)(nil)
+	})
+	base, _ := val.(*cfgtypes.RankBaseConfig)
+	if base == nil {
+		return nil, fmt.Errorf("RankBase config not found for gameId=%d, bizType=%s", gameId, bizType)
 	}
-	return nil, fmt.Errorf("RankBase config not found for gameId=%d, bizType=%s", gameId, bizType)
+	return base, nil
 }
 
 // GetRankBaseName 返回指定游戏和业务类型在 RankBase 配置中的名称（活动类型名）。

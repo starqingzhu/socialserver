@@ -6,7 +6,7 @@ import (
 	"time"
 
 	commonrank "common/rank"
-	"socialserver/internal/rank/engine"
+	"common/rank/engine"
 	"socialserver/internal/rank/periodic"
 
 	goredis "golib/redis"
@@ -31,10 +31,9 @@ func TestHandleDeleteEventCleansMemberIndex(t *testing.T) {
 		rdb:            rdb,
 		rankService:    commonrank.NewRedisService(rdb),
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 	}
-	m.periodicHandler = periodic.NewHandler(rdb, nil, m)
+	m.initKinds(rdb, nil)
 
 	now := time.Now().UnixMilli()
 	cfg := engine.Config{

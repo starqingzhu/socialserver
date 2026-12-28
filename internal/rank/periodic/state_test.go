@@ -3,8 +3,6 @@ package periodic
 import (
 	"testing"
 	"time"
-
-	"socialserver/internal/rank/engine"
 )
 
 func TestComputeRoundAt(t *testing.T) {
@@ -43,12 +41,12 @@ func TestMaxRound(t *testing.T) {
 		open, close int64
 		want        int32
 	}{
-		{0, 300000, 1},            // 恰好一轮
-		{0, 300001, 2},            // 越过一轮边界
-		{0, 600000, 2},            // 两整轮
-		{0, 1_000_000, 4},         // 3 整轮 + 余量
-		{0, 0, 1},                 // 无效窗口
-		{1000, 0, 1},              // close < open
+		{0, 300000, 1},    // 恰好一轮
+		{0, 300001, 2},    // 越过一轮边界
+		{0, 600000, 2},    // 两整轮
+		{0, 1_000_000, 4}, // 3 整轮 + 余量
+		{0, 0, 1},         // 无效窗口
+		{1000, 0, 1},      // close < open
 	}
 	for _, c := range cases {
 		p := &PeriodicState{CycleMinutes: 5, TotalOpenTime: c.open, TotalCloseTime: c.close}
@@ -151,7 +149,7 @@ func TestNewPeriodicStatePositionsToCurrentRound(t *testing.T) {
 
 func TestNewPeriodicStateClampsToLastRoundAfterClose(t *testing.T) {
 	now := time.Now().UnixMilli()
-	open := now - 60*60*1000 // 1 小时前开始
+	open := now - 60*60*1000  // 1 小时前开始
 	close := now - 30*60*1000 // 30 分钟前已结束
 	state, err := NewPeriodicState(0, "balloon", 1, 10, open, close)
 	if err != nil {
@@ -231,7 +229,7 @@ func TestComputeRoundWindowShortenCycle(t *testing.T) {
 
 // TestBaseCycleMinutesCompat 验证 BaseCycleMinutes 缺失（旧数据）时退化为 CycleMinutes。
 func TestBaseCycleMinutesCompat(t *testing.T) {
-	saved := engine.PeriodicSavedState{
+	saved := SavedState{
 		CycleMinutes:   15,
 		TotalOpenTime:  0,
 		TotalCloseTime: 1000000,
@@ -270,5 +268,121 @@ func TestAdvanceRoundAfterCycleChange(t *testing.T) {
 	wantClose := int64(120 * 60 * 1000)
 	if state.RoundOpenTime != wantOpen || state.RoundCloseTime != wantClose {
 		t.Fatalf("round 3 window = [%d,%d], want [%d,%d]", state.RoundOpenTime, state.RoundCloseTime, wantOpen, wantClose)
+	}
+}
+
+// TestSavedStateExtraRoundTrip 验证周期状态经 Extra（不透明 map）往返：
+// MongoDB bson inline 解码出的 map 数字为 int64，广播 JSON 解码出的为 float64，
+// SavedStateFromExtra 用 JSON 中转，两种形态都必须无损还原。
+func TestSavedStateExtraRoundTrip(t *testing.T) {
+	want := SavedState{
+		CycleMinutes: 15, BaseCycleMinutes: 15,
+		TotalOpenTime: 1000, TotalCloseTime: 9000,
+		CurrentRound: 4, RoundOpenTime: 4000, RoundCloseTime: 5000,
+		LastCleanedRound: 2,
+	}
+	// 1) bson inline 形态（int32/int64）
+	var bsonLike = map[string]any{
+		ExtraKeyPeriodic: map[string]any{
+			"cycleMinutes": int32(want.CycleMinutes), "baseCycleMinutes": int32(want.BaseCycleMinutes),
+			"totalOpenTime": want.TotalOpenTime, "totalCloseTime": want.TotalCloseTime,
+			"currentRound": int32(want.CurrentRound), "roundOpenTime": want.RoundOpenTime,
+			"roundCloseTime": want.RoundCloseTime, "lastCleanedRound": int32(want.LastCleanedRound),
+		},
+	}
+	if got, ok := SavedStateFromExtra(bsonLike); !ok || got != want {
+		t.Fatalf("bson-like extra: got %+v ok=%v, want %+v", got, ok, want)
+	}
+	// 2) JSON 广播形态（float64）
+	var jsonLike = map[string]any{
+		ExtraKeyPeriodic: map[string]any{
+			"cycleMinutes": float64(want.CycleMinutes), "baseCycleMinutes": float64(want.BaseCycleMinutes),
+			"totalOpenTime": float64(want.TotalOpenTime), "totalCloseTime": float64(want.TotalCloseTime),
+			"currentRound": float64(want.CurrentRound), "roundOpenTime": float64(want.RoundOpenTime),
+			"roundCloseTime": float64(want.RoundCloseTime), "lastCleanedRound": float64(want.LastCleanedRound),
+		},
+	}
+	if got, ok := SavedStateFromExtra(jsonLike); !ok || got != want {
+		t.Fatalf("json-like extra: got %+v ok=%v, want %+v", got, ok, want)
+	}
+	// 3) 缺失 / nil
+	if _, ok := SavedStateFromExtra(nil); ok {
+		t.Fatal("nil extra should not yield a state")
+	}
+	if _, ok := SavedStateFromExtra(map[string]any{ExtraKeyPeriodic: nil}); ok {
+		t.Fatal("nil periodic should not yield a state")
+	}
+}
+
+// TestRoundScopeRoundTrip 验证轮次作用域后缀格式与解析互逆，非轮次格式判失败。
+func TestRoundScopeRoundTrip(t *testing.T) {
+	for _, r := range []int32{1, 2, 15, 9999} {
+		scope := RoundScope(r)
+		got, ok := ParseRoundScope(scope)
+		if !ok || got != r {
+			t.Fatalf("RoundScope(%d)=%q → ParseRoundScope=(%d,%v)", r, scope, got, ok)
+		}
+	}
+	for _, bad := range []string{"", "r", "r0", "r-1", "x2", "r1a", "2"} {
+		if got, ok := ParseRoundScope(bad); ok {
+			t.Errorf("ParseRoundScope(%q) = (%d,true), want false", bad, got)
+		}
+	}
+}
+
+// TestExtraMonotonicFields 验证周期状态展开为 Extra 点路径字段：
+// 单调字段（currentRound/lastCleanedRound）必须用 $max，其余时间字段用 $set；
+// 字段名必须与 SavedState 的 bson/json 标签一致，否则写进 Mongo 的 periodic 子文档
+// 与 SavedStateFromExtra 读出的键对不上。
+func TestExtraMonotonicFields(t *testing.T) {
+	s := SavedState{
+		CycleMinutes: 15, BaseCycleMinutes: 20,
+		TotalOpenTime: 1000, TotalCloseTime: 9000,
+		CurrentRound: 4, RoundOpenTime: 4000, RoundCloseTime: 5000,
+		LastCleanedRound: 2,
+	}
+	setFields, maxFields := s.ExtraMonotonicFields()
+
+	wantSet := map[string]any{
+		"periodic.cycleMinutes":     int32(15),
+		"periodic.baseCycleMinutes": int32(20),
+		"periodic.totalOpenTime":    int64(1000),
+		"periodic.totalCloseTime":   int64(9000),
+		"periodic.roundOpenTime":    int64(4000),
+		"periodic.roundCloseTime":   int64(5000),
+	}
+	if len(setFields) != len(wantSet) {
+		t.Fatalf("setFields = %#v, want %#v", setFields, wantSet)
+	}
+	for k, want := range wantSet {
+		if got, ok := setFields[k]; !ok || got != want {
+			t.Errorf("setFields[%q] = %v (ok=%v), want %v", k, got, ok, want)
+		}
+	}
+	if _, exists := setFields["periodic.currentRound"]; exists {
+		t.Error("currentRound 不应出现在 $set 中（必须走 $max）")
+	}
+	if _, exists := setFields["periodic.lastCleanedRound"]; exists {
+		t.Error("lastCleanedRound 不应出现在 $set 中（必须走 $max）")
+	}
+	if len(maxFields) != 2 {
+		t.Fatalf("maxFields = %#v, want 2 fields", maxFields)
+	}
+	if maxFields["periodic.currentRound"] != 4 || maxFields["periodic.lastCleanedRound"] != 2 {
+		t.Fatalf("maxFields 值不符: %#v", maxFields)
+	}
+}
+
+// TestHandlerSetNXNilRedis 验证 Handler 在 rdb 未初始化时 setNX 不 panic，返回 (false, nil)，
+// 调用方按「未抢到锁」处理（单测/降级场景）。
+func TestHandlerSetNXNilRedis(t *testing.T) {
+	h := NewHandler(nil, nil, nil)
+	locked, err := h.setNX("rank:periodic_register:g0_x:1", time.Second)
+	if err != nil || locked {
+		t.Fatalf("nil rdb setNX = (%v, %v), want (false, nil)", locked, err)
+	}
+	var nilHandler *Handler
+	if locked, err := nilHandler.setNX("k", time.Second); err != nil || locked {
+		t.Fatalf("nil handler setNX = (%v, %v), want (false, nil)", locked, err)
 	}
 }

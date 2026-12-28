@@ -3,8 +3,6 @@ package rankservice
 import (
 	"context"
 	"encoding/json"
-	"strconv"
-	"strings"
 	"time"
 
 	rediskeys "common/redis"
@@ -44,31 +42,13 @@ func encodeMemberEntry(e MemberEntry) string {
 	return string(data)
 }
 
-// decodeMemberEntry 优先按 JSON 解析；失败时回退旧版冒号格式——存量索引条目带 7 天 TTL，
-// 过渡期内的混合数据仍可解码。
+// decodeMemberEntry 只接受 JSON 格式（对旧版冒号格式的兼容已删除：生产无旧格式数据）。
 func decodeMemberEntry(s string) (MemberEntry, bool) {
 	var j memberEntryJSON
-	if err := json.Unmarshal([]byte(s), &j); err == nil && j.BizType != "" {
-		return MemberEntry{BizType: BizType(j.BizType), ActID: j.ActID, GroupID: j.GroupID}, true
-	}
-
-	parts := strings.SplitN(s, ":", 3)
-	if len(parts) != 3 {
+	if err := json.Unmarshal([]byte(s), &j); err != nil || j.BizType == "" {
 		return MemberEntry{}, false
 	}
-	actID, err := strconv.ParseInt(parts[1], 10, 32)
-	if err != nil {
-		return MemberEntry{}, false
-	}
-	groupID, err := strconv.ParseInt(parts[2], 10, 32)
-	if err != nil {
-		return MemberEntry{}, false
-	}
-	return MemberEntry{
-		BizType: BizType(parts[0]),
-		ActID:   int32(actID),
-		GroupID: int32(groupID),
-	}, true
+	return MemberEntry{BizType: BizType(j.BizType), ActID: j.ActID, GroupID: j.GroupID}, true
 }
 
 func (idx *MemberIndex) Track(gameId int32, userID int64, entry MemberEntry) {
@@ -93,6 +73,45 @@ func (idx *MemberIndex) Track(gameId int32, userID int64, entry MemberEntry) {
 		}
 	}
 	idx.entries[userID] = append(idx.entries[userID], entry)
+}
+
+// TrackBatch 批量写入成员索引（P4）：冷启动 ensureLoaded 会把全量成员逐个回调 onMemberJoin，
+// 原实现每成员一次 SAdd+Expire 往返；这里按 chunk 合并进 pipeline，把 N 次往返压到 N/512。
+func (idx *MemberIndex) TrackBatch(gameId int32, entries map[int64]MemberEntry) {
+	if idx.rdb == nil {
+		for userID, entry := range entries {
+			idx.Track(gameId, userID, entry)
+		}
+		return
+	}
+	if len(entries) == 0 {
+		return
+	}
+	ctx := context.Background()
+	pipe := idx.rdb.Pipeline()
+	pending := 0
+	flush := func() {
+		if pending == 0 {
+			return
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			zaplog.LoggerSugar.Warnf("rank: member index track batch gameId=%d size=%d: %v", gameId, pending, err)
+		}
+		pipe = idx.rdb.Pipeline()
+		pending = 0
+	}
+	for userID, entry := range entries {
+		key := rediskeys.GetGameRankMemberIndexKey(gameId, userID)
+		pipe.SAdd(ctx, key, encodeMemberEntry(entry))
+		if idx.ttl > 0 {
+			pipe.Expire(ctx, key, idx.ttl)
+		}
+		pending++
+		if pending >= removeUserEntriesChunk {
+			flush()
+		}
+	}
+	flush()
 }
 
 func (idx *MemberIndex) Lookup(gameId int32, userID int64) []MemberEntry {

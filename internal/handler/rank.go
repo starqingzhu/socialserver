@@ -11,6 +11,8 @@ import (
 	cfgtypes "common/configmgr/types"
 	"common/gameid"
 	"common/rank"
+	"common/rank/engine"
+	robotpkg "common/rank/engine/robot"
 	rediskeys "common/redis"
 	libdispatch "golib/dispatch"
 	dispatchproto "golib/dispatch/proto"
@@ -20,7 +22,6 @@ import (
 	pb "pbcommon/gen/ss/msg"
 	"socialserver/internal/dispatch"
 	rankservice "socialserver/internal/rank"
-	"socialserver/internal/rank/engine"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -116,23 +117,20 @@ func handleUpsertScore(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 	}()
 
 	bizType := rankservice.BizType(req.BizType)
-	currentRound := int32(1)
 	manager := rankservice.GetGlobalManager()
-	if manager != nil {
-		currentRound = manager.GetResolvedCurrentRound(gameId, bizType, req.ActId)
-		if req.Round > 0 && req.Round != currentRound {
-			resp.MsgCode = commonMsg.MsgCode_CODE_RANK_ROUND_CHANGED
-			resp.CurrentRound = currentRound
-			return nil
-		}
-	}
-
 	if manager == nil {
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
-	svc := manager.GetEngineService(gameId, bizType, req.ActId)
+	live := manager.ResolveLive(gameId, bizType, req.ActId, req.Round)
+	currentRound := live.CurrentRound
+	if live.RoundMismatch {
+		resp.MsgCode = commonMsg.MsgCode_CODE_RANK_ROUND_CHANGED
+		resp.CurrentRound = currentRound
+		return nil
+	}
+	svc := live.Service
 	if svc == nil {
-		if manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
+		if live.TrulyNotFound {
 			resp.MsgCode = commonMsg.MsgCode_CODE_RANK_NOT_FOUND
 			return nil
 		}
@@ -172,11 +170,12 @@ func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
 	bizType := rankservice.BizType(req.BizType)
-	svc, isHistorical := manager.ResolveEngineService(gameId, bizType, req.ActId, req.Round)
+	route := manager.ResolveQuery(gameId, bizType, req.ActId, req.Round)
+	svc := route.Service
 
 	currentRound := manager.GetResolvedCurrentRound(gameId, bizType, req.ActId)
 
-	if isHistorical {
+	if route.Mode == rankservice.QueryHistorical {
 		snapshots, mySnap, err := manager.GetHistoricalRoundList(ctx, gameId, bizType, req.ActId, req.Round, req.UserId, req.Start, req.End)
 		if err != nil {
 			return status.Error(codes.Internal, err.Error())
@@ -188,8 +187,8 @@ func handleGetRankList(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 		return nil
 	}
 
-	if svc == nil {
-		if manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
+	if route.Mode == rankservice.QueryNotFound || svc == nil {
+		if route.Mode == rankservice.QueryNotFound || manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
 			resp.MsgCode = commonMsg.MsgCode_CODE_RANK_NOT_FOUND
 			return nil
 		}
@@ -244,9 +243,10 @@ func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
 	bizType := rankservice.BizType(req.BizType)
-	svc, isHistorical := manager.ResolveEngineService(gameId, bizType, req.ActId, req.Round)
+	route := manager.ResolveQuery(gameId, bizType, req.ActId, req.Round)
+	svc := route.Service
 	_ = manager.GetResolvedCurrentRound(gameId, bizType, req.ActId) // 保证多节点轮次一致性（日志用）
-	if isHistorical {
+	if route.Mode == rankservice.QueryHistorical {
 		zaplog.LoggerSugar.Infof("[rank] S2SGetMemberRank route=historical bizType=%s actId=%d userId=%d round=%d",
 			req.BizType, req.ActId, req.UserId, req.Round)
 		_, mySnap, err := manager.GetHistoricalRoundList(ctx, gameId, bizType, req.ActId, req.Round, req.UserId, 0, -1)
@@ -262,8 +262,8 @@ func handleGetMemberRank(ctx context.Context, meta libdispatch.Meta, req *pb.PBS
 		resp.SettleStage = 1
 		return nil
 	}
-	if svc == nil {
-		if manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
+	if route.Mode == rankservice.QueryNotFound || svc == nil {
+		if route.Mode == rankservice.QueryNotFound || manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
 			resp.MsgCode = commonMsg.MsgCode_CODE_RANK_NOT_FOUND
 			return nil
 		}
@@ -326,8 +326,9 @@ func handleGetRewardUsers(ctx context.Context, meta libdispatch.Meta, req *pb.PB
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
 	bizType := rankservice.BizType(req.BizType)
-	svc, isHistorical := manager.ResolveEngineService(gameId, bizType, req.ActId, req.Round)
-	if isHistorical {
+	route := manager.ResolveQuery(gameId, bizType, req.ActId, req.Round)
+	svc := route.Service
+	if route.Mode == rankservice.QueryHistorical {
 		userIDs, err := manager.GetHistoricalRewardUsers(ctx, gameId, bizType, req.ActId, req.Round)
 		if err != nil {
 			return status.Error(codes.Internal, err.Error())
@@ -336,8 +337,8 @@ func handleGetRewardUsers(ctx context.Context, meta libdispatch.Meta, req *pb.PB
 		resp.UserIds = userIDs
 		return nil
 	}
-	if svc == nil {
-		if manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
+	if route.Mode == rankservice.QueryNotFound || svc == nil {
+		if route.Mode == rankservice.QueryNotFound || manager.IsRankTrulyNotFound(gameId, bizType, req.ActId) {
 			resp.MsgCode = commonMsg.MsgCode_CODE_RANK_NOT_FOUND
 			return nil
 		}
@@ -364,8 +365,9 @@ func handleClaimReward(ctx context.Context, meta libdispatch.Meta, req *pb.PBS2S
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
 	bizType := rankservice.BizType(req.BizType)
-	svc, isHistorical := manager.ResolveEngineService(gameId, bizType, req.ActId, req.Round)
-	if isHistorical {
+	route := manager.ResolveQuery(gameId, bizType, req.ActId, req.Round)
+	svc := route.Service
+	if route.Mode == rankservice.QueryHistorical {
 		claimed, claimTime, err := manager.ClaimHistoricalReward(gameId, bizType, req.ActId, req.Round, req.UserId)
 		if err != nil {
 			return status.Error(codes.Internal, err.Error())
@@ -409,8 +411,9 @@ func handleGetClaimStatus(ctx context.Context, meta libdispatch.Meta, req *pb.PB
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
 	bizType := rankservice.BizType(req.BizType)
-	svc, isHistorical := manager.ResolveEngineService(gameId, bizType, req.ActId, req.Round)
-	if isHistorical {
+	route := manager.ResolveQuery(gameId, bizType, req.ActId, req.Round)
+	svc := route.Service
+	if route.Mode == rankservice.QueryHistorical {
 		claimed, claimTime, err := manager.GetHistoricalClaimStatus(gameId, bizType, req.ActId, req.Round, req.UserId)
 		if err != nil {
 			return status.Error(codes.Internal, err.Error())
@@ -518,17 +521,10 @@ func handleGetRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2S
 	var rankType pb.RankType = pb.RankType_RANK_TYPE_ONCE
 	var cycleMinutes, currentRound int32
 	if manager != nil {
-		if state := manager.GetPeriodicState(gameId, rankservice.BizType(req.BizType), req.ActId); state != nil {
-			rankType = pb.RankType_RANK_TYPE_PERIODIC
-			// 用当前轮实际窗口时长计算周期，保证 GM 展示的是本轮真实周期。
-			// 最后一轮被 TotalCloseTime 截断、或配置变更后边缘场景下，
-			// 这比直接读 state.CycleMinutes 更准确。
-			if state.RoundCloseTime > state.RoundOpenTime {
-				cycleMinutes = int32((state.RoundCloseTime - state.RoundOpenTime) / (60 * 1000))
-			} else {
-				cycleMinutes = state.CycleMinutes
-			}
-			currentRound = manager.GetResolvedCurrentRound(gameId, rankservice.BizType(req.BizType), req.ActId)
+		rankType = rankTypeToProto(manager.RankTypeOf(gameId, rankservice.BizType(req.BizType), req.ActId))
+		if view, ok := manager.GetPeriodicView(gameId, rankservice.BizType(req.BizType), req.ActId); ok {
+			cycleMinutes = view.CycleMinutes
+			currentRound = view.CurrentRound
 		}
 	}
 
@@ -540,8 +536,14 @@ func handleGetRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PBS2S
 	resp.OpenTime = cfg.OpenTime
 	resp.CloseTime = cfg.CloseTime
 	resp.GameEndTime = effectiveGameEndTime(cfg.GameEndTime, cfg.CloseTime)
-	resp.RobotTiers = cfgRobotTiersToProto(cfg.RobotTiers)
-	resp.RobotInfos = cfgRobotInfosToProto(cfg.RobotInfos)
+	var robotCfg *robotpkg.Config
+	if cfg.FillerConfig != nil {
+		robotCfg, _ = cfg.FillerConfig.(*robotpkg.Config)
+	}
+	if robotCfg != nil {
+		resp.RobotTiers = cfgRobotTiersToProto(robotCfg.Tiers)
+		resp.RobotInfos = cfgRobotInfosToProto(robotCfg.Infos)
+	}
 	resp.Settled = svc.IsSettled()
 	resp.GroupCount = svc.GroupCount()
 	resp.MemberCount = svc.MemberCount()
@@ -563,12 +565,21 @@ func handleUpdateRankConfig(_ context.Context, meta libdispatch.Meta, req *pb.PB
 	if manager == nil {
 		return status.Error(codes.Internal, "rank manager not initialized")
 	}
-	cfg := engine.Config{
-		OpenTime:    req.OpenTime,
-		CloseTime:   req.CloseTime,
-		GameEndTime: req.GameEndTime,
+	// 显式补丁（G6）：proto 中 0 表示未设置，只有非零字段才更新。
+	var patch engine.ConfigPatch
+	if req.OpenTime > 0 {
+		v := req.OpenTime
+		patch.OpenTime = &v
 	}
-	if err := manager.UpdateService(gameId, rankservice.BizType(req.BizType), req.ActId, cfg); err != nil {
+	if req.CloseTime > 0 {
+		v := req.CloseTime
+		patch.CloseTime = &v
+	}
+	if req.GameEndTime > 0 {
+		v := req.GameEndTime
+		patch.GameEndTime = &v
+	}
+	if err := manager.UpdateService(gameId, rankservice.BizType(req.BizType), req.ActId, patch); err != nil {
 		return status.Error(codes.NotFound, err.Error())
 	}
 	return nil
@@ -610,26 +621,20 @@ func handleListRankConfigs(_ context.Context, meta libdispatch.Meta, req *pb.PBS
 	infos := manager.ListServices(gameId, rankservice.BizType(req.BizType))
 	ranks := make([]*pb.PBRankConfigSummary, len(infos))
 	for i, info := range infos {
-		var rankType pb.RankType = pb.RankType_RANK_TYPE_ONCE
+		rankType := rankTypeToProto(info.RankType)
 		var cycleMinutes, currentRound int32
 		openTime := info.Config.OpenTime
 		closeTime := info.Config.CloseTime
 		gameEndTime := effectiveGameEndTime(info.Config.GameEndTime, info.Config.CloseTime)
 		createTime := info.CreateTime
-		if state := manager.GetPeriodicState(gameId, info.BizType, info.ActID); state != nil {
-			rankType = pb.RankType_RANK_TYPE_PERIODIC
-			// 用当前轮实际窗口时长计算周期，保证 GM 展示的是本轮真实周期。
-			if state.RoundCloseTime > state.RoundOpenTime {
-				cycleMinutes = int32((state.RoundCloseTime - state.RoundOpenTime) / (60 * 1000))
-			} else {
-				cycleMinutes = state.CycleMinutes
-			}
-			currentRound = manager.GetResolvedCurrentRound(gameId, info.BizType, info.ActID)
+		if view, ok := manager.GetPeriodicView(gameId, info.BizType, info.ActID); ok {
+			cycleMinutes = view.CycleMinutes
+			currentRound = view.CurrentRound
 			// 列表页展示活动总时间窗口；当前轮次窗口通过 CycleMinutes + CurrentRound 体现。
-			openTime = state.TotalOpenTime
-			closeTime = state.TotalCloseTime
-			gameEndTime = state.TotalCloseTime
-			createTime = state.TotalOpenTime
+			openTime = view.TotalOpenTime
+			closeTime = view.TotalCloseTime
+			gameEndTime = view.TotalCloseTime
+			createTime = view.TotalOpenTime
 		}
 		ranks[i] = &pb.PBRankConfigSummary{
 			BizType:          string(info.BizType),
@@ -801,18 +806,16 @@ func handleDeletePlayerRankData(_ context.Context, meta libdispatch.Meta, req *p
 	entries := manager.GetMemberEntries(gameId, userId)
 	deletedCount := int32(0)
 	for _, entry := range entries {
-		svc := manager.GetEngineService(gameId, entry.BizType, entry.ActID)
-		if svc == nil {
-			zaplog.LoggerSugar.Warnf("DeletePlayerRankData: engine service not found, gameId=%d, bizType=%s, actID=%d",
-				gameId, entry.BizType, entry.ActID)
-			continue
-		}
-		if err := svc.RemoveMember(userId); err != nil {
+		// 多节点：优先走本节点服务；服务不在本节点内存时由 Manager 兜底直接基于 Store 清理。
+		removed, err := manager.RemoveMemberForDelete(gameId, entry, userId)
+		if err != nil {
 			zaplog.LoggerSugar.Errorf("DeletePlayerRankData: remove member failed, userId=%d, gameId=%d, bizType=%s, actID=%d, err=%v",
 				userId, gameId, entry.BizType, entry.ActID, err)
 			continue
 		}
-		deletedCount++
+		if removed {
+			deletedCount++
+		}
 	}
 
 	// 清理成员索引
@@ -845,7 +848,18 @@ func lookupEngineService(gameId int32, bizType rankservice.BizType, actID int32)
 	return svc, nil
 }
 
-func cfgRobotTiersToProto(tiers []engine.RobotTierCfg) []*pb.PBRobotTierCfg {
+func rankTypeToProto(t int32) pb.RankType {
+	switch t {
+	case rankservice.RankTypePeriodic:
+		return pb.RankType_RANK_TYPE_PERIODIC
+	case rankservice.RankTypeOnce:
+		return pb.RankType_RANK_TYPE_ONCE
+	default:
+		return pb.RankType_RANK_TYPE_UNSPECIFIED
+	}
+}
+
+func cfgRobotTiersToProto(tiers []robotpkg.Tier) []*pb.PBRobotTierCfg {
 	if len(tiers) == 0 {
 		return nil
 	}
@@ -862,7 +876,7 @@ func cfgRobotTiersToProto(tiers []engine.RobotTierCfg) []*pb.PBRobotTierCfg {
 	return result
 }
 
-func cfgRobotInfosToProto(infos []engine.RobotInfoEntry) []*commonMsg.PBAvatarInfo {
+func cfgRobotInfosToProto(infos []robotpkg.Info) []*commonMsg.PBAvatarInfo {
 	if len(infos) == 0 {
 		return nil
 	}

@@ -14,8 +14,8 @@ import (
 	"net/http"
 	"strconv"
 
-	rankservice "socialserver/internal/rank"
 	goredis "golib/redis"
+	rankservice "socialserver/internal/rank"
 
 	"github.com/gin-gonic/gin"
 	"golib/zaplog"
@@ -75,18 +75,16 @@ func DeletePlayerRankData(ctx *gin.Context) {
 	// 2. 逐个移除
 	deletedCount := 0
 	for _, entry := range entries {
-		svc := manager.GetEngineService(gameId.Int32(), entry.BizType, entry.ActID)
-		if svc == nil {
-			zaplog.LoggerSugar.Warnf("DeletePlayerRankData: engine service not found, gameId=%d, bizType=%s, actID=%d",
-				gameId, entry.BizType, entry.ActID)
-			continue
-		}
-		if err := svc.RemoveMember(userId); err != nil {
+		// 多节点：优先走本节点服务；服务不在本节点内存时由 Manager 兜底直接基于 Store 清理。
+		removed, err := manager.RemoveMemberForDelete(gameId.Int32(), entry, userId)
+		if err != nil {
 			zaplog.LoggerSugar.Errorf("DeletePlayerRankData: remove member failed, userId=%d, gameId=%d, bizType=%s, actID=%d, err=%v",
 				userId, gameId, entry.BizType, entry.ActID, err)
 			continue
 		}
-		deletedCount++
+		if removed {
+			deletedCount++
+		}
 	}
 
 	// 3. 清理成员索引（直接删除该用户的 member_index key；无论 entries 是否为空都执行）
@@ -95,6 +93,9 @@ func DeletePlayerRankData(ctx *gin.Context) {
 		zaplog.LoggerSugar.Warnf("DeletePlayerRankData: del member_index key failed, userId=%d, gameId=%d, key=%s, err=%v",
 			userId, gameId, redisKey, err)
 	}
+
+	// 广播到其他节点：RemoveMember 只清了执行节点的内存缓存，其余节点收到后逐出该用户缓存。
+	manager.PublishMemberDelete(gameId.Int32(), userId)
 
 	zaplog.LoggerSugar.Infof("DeletePlayerRankData success, userId=%d, gameId=%d, entries=%d, deleted=%d",
 		userId, gameId, len(entries), deletedCount)

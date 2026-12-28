@@ -1,25 +1,94 @@
 package periodic
 
 import (
+	"encoding/json"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
-
-	"socialserver/internal/rank/engine"
 )
+
+// ExtraKeyPeriodic 是周期排行榜状态在配置文档 Extra（不透明字段）中的键名。
+const ExtraKeyPeriodic = "periodic"
+
+// SavedState 周期排行榜运行时状态的持久化形态，与逻辑活动的配置文档一同存储
+// （引擎只把它当作不透明 Extra 字段原样透传，不解析其内容）。
+type SavedState struct {
+	CycleMinutes     int32 `bson:"cycleMinutes" json:"cycleMinutes"`
+	BaseCycleMinutes int32 `bson:"baseCycleMinutes" json:"baseCycleMinutes"` // 初始周期，用于历史轮次时间窗口计算
+	TotalOpenTime    int64 `bson:"totalOpenTime" json:"totalOpenTime"`
+	TotalCloseTime   int64 `bson:"totalCloseTime" json:"totalCloseTime"`
+	CurrentRound     int32 `bson:"currentRound" json:"currentRound"`
+	RoundOpenTime    int64 `bson:"roundOpenTime" json:"roundOpenTime"`
+	RoundCloseTime   int64 `bson:"roundCloseTime" json:"roundCloseTime"`
+	LastCleanedRound int32 `bson:"lastCleanedRound" json:"lastCleanedRound"` // 已清理的历史轮次上限，避免每次启动全量遍历
+}
+
+// SavedStateFromExtra 从配置文档的 Extra 中读取周期状态。
+// 既支持 MongoDB（bson inline 解码出的 map，数字为 int32/int64），
+// 也支持广播（JSON 解码出的 map，数字为 float64）：统一走 JSON 中转。
+func SavedStateFromExtra(extra map[string]any) (SavedState, bool) {
+	if len(extra) == 0 {
+		return SavedState{}, false
+	}
+	raw, ok := extra[ExtraKeyPeriodic]
+	if !ok || raw == nil {
+		return SavedState{}, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return SavedState{}, false
+	}
+	var s SavedState
+	if err := json.Unmarshal(data, &s); err != nil {
+		return SavedState{}, false
+	}
+	return s, true
+}
+
+// ToExtra 返回写入配置文档 Extra 的周期状态字段。
+func (s SavedState) ToExtra() map[string]any {
+	return map[string]any{ExtraKeyPeriodic: s}
+}
+
+// ExtraMonotonicFields 把持久化状态展开为 Extra 的点路径更新字段：
+//   - currentRound / lastCleanedRound 为单调字段，用 $max（跨节点异步写乱序时不会回退）；
+//   - 其余字段用 $set。
+//
+// 供 DAO.UpdateRankConfigExtraMonotonic 使用。MongoDB 里 ExtraKeyPeriodic 是内嵌文档，
+// 点路径写入会合并到已有 periodic 子文档，而不是整对象覆盖。
+func (s SavedState) ExtraMonotonicFields() (setFields map[string]any, maxFields map[string]int64) {
+	p := ExtraKeyPeriodic + "."
+	setFields = map[string]any{
+		p + "cycleMinutes":     s.CycleMinutes,
+		p + "baseCycleMinutes": s.BaseCycleMinutes,
+		p + "totalOpenTime":    s.TotalOpenTime,
+		p + "totalCloseTime":   s.TotalCloseTime,
+		p + "roundOpenTime":    s.RoundOpenTime,
+		p + "roundCloseTime":   s.RoundCloseTime,
+	}
+	maxFields = map[string]int64{
+		p + "currentRound":     int64(s.CurrentRound),
+		p + "lastCleanedRound": int64(s.LastCleanedRound),
+	}
+	return setFields, maxFields
+}
 
 // PeriodicState 周期排行榜的运行时状态，由 Handler 维护。
 // 逻辑活动 (bizType+actID) 对应一个 PeriodicState；
 // 每轮对应一个 engine.Service，内部 BizId 格式为 "{bizType}_{actID}_r{round}"。
 //
 // 并发规则：
-//   - BizType/ActID/CycleMinutes/TotalOpenTime/TotalCloseTime 创建后不可变，可直接读。
-//   - currentRound 由 tick 单 goroutine 写，多 RPC goroutine 读：通过 atomic 保护。
-//   - RoundOpenTime/RoundCloseTime 仅由 tick goroutine 读写，无需额外同步。
+//   - BizType/ActID/BaseCycleMinutes 创建后不可变，可直接读；
+//     运行期会变化的时间字段（CycleMinutes/TotalOpenTime/TotalCloseTime/RoundOpenTime/
+//     RoundCloseTime/lastCleanedRound）必须通过带锁访问器读写——tick goroutine 写、
+//     RPC/广播 goroutine 读（S6）。
+//   - currentRound 通过 atomic 保护。
 type PeriodicState struct {
-	GameID             int32
-	BizType            string
-	ActID              int32
+	mu               sync.RWMutex
+	GameID           int32
+	BizType          string
+	ActID            int32
 	CycleMinutes     int32
 	BaseCycleMinutes int32 // 初始周期，历史轮次时间窗口计算用（周期变更后保持不变）
 	TotalOpenTime    int64
@@ -29,6 +98,82 @@ type PeriodicState struct {
 	RoundOpenTime    int64
 	RoundCloseTime   int64
 	lastCleanedRound int32 // 已清理的历史轮次上限，避免每次启动全量遍历
+}
+
+// SnapshotWindow 线程安全地返回当前轮的时间窗口与周期。
+func (p *PeriodicState) SnapshotWindow() (cycleMinutes int32, roundOpen, roundClose int64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.CycleMinutes, p.RoundOpenTime, p.RoundCloseTime
+}
+
+// GetCycleMinutes 线程安全地返回当前周期（分钟）。
+func (p *PeriodicState) GetCycleMinutes() int32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.CycleMinutes
+}
+
+// GetTotalTimes 线程安全地返回活动总时间窗口。
+func (p *PeriodicState) GetTotalTimes() (open, close int64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.TotalOpenTime, p.TotalCloseTime
+}
+
+// GetRoundWindow 线程安全地返回当前轮的时间窗口。
+func (p *PeriodicState) GetRoundWindow() (open, close int64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.RoundOpenTime, p.RoundCloseTime
+}
+
+// setCycleMinutes 线程安全地设置周期。
+func (p *PeriodicState) setCycleMinutes(v int32) {
+	p.mu.Lock()
+	p.CycleMinutes = v
+	p.mu.Unlock()
+}
+
+// setRoundWindow 线程安全地设置当前轮时间窗口。
+func (p *PeriodicState) setRoundWindow(open, close int64) {
+	p.mu.Lock()
+	p.RoundOpenTime = open
+	p.RoundCloseTime = close
+	p.mu.Unlock()
+}
+
+// GetLastCleanedRound 线程安全地返回已清理的历史轮次上限。
+func (p *PeriodicState) GetLastCleanedRound() int32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.lastCleanedRound
+}
+
+// ApplyTotalTimes 线程安全地更新活动总时间窗口（GM 修改配置时使用）。
+// 只更新非 nil 的字段；当前轮已保存的窗口不回溯改写，后续轮次按新总时间截断。
+func (p *PeriodicState) ApplyTotalTimes(openTime, closeTime, gameEndTime *int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if openTime != nil {
+		p.TotalOpenTime = *openTime
+	}
+	end := (*int64)(nil)
+	if closeTime != nil {
+		end = closeTime
+	} else if gameEndTime != nil {
+		end = gameEndTime
+	}
+	if end != nil {
+		p.TotalCloseTime = *end
+	}
+}
+
+// setLastCleanedRound 线程安全地设置已清理的历史轮次上限。
+func (p *PeriodicState) setLastCleanedRound(v int32) {
+	p.mu.Lock()
+	p.lastCleanedRound = v
+	p.mu.Unlock()
 }
 
 // RoundInfo 轮次摘要。
@@ -113,38 +258,45 @@ func (p *PeriodicState) currentBizId() string {
 //   - 未来轮次：从当前轮结束时间 RoundCloseTime 开始按新周期递增，避免周期变长后出现时间空白
 //   - 历史轮次：用 BaseCycleMinutes（初始周期）计算，保证显示时间与实际运行时一致
 func (p *PeriodicState) computeRoundWindow(round int32) (openTime, closeTime int64) {
-	if p.CycleMinutes <= 0 {
-		return p.TotalOpenTime, p.TotalCloseTime
+	p.mu.RLock()
+	cycleMinutes := p.CycleMinutes
+	baseCycleMinutes := p.BaseCycleMinutes
+	currentRound := p.GetCurrentRound()
+	roundOpen, roundClose := p.RoundOpenTime, p.RoundCloseTime
+	totalOpen, totalClose := p.TotalOpenTime, p.TotalCloseTime
+	p.mu.RUnlock()
+	if cycleMinutes <= 0 {
+		return totalOpen, totalClose
 	}
 
 	// 当前轮：返回保存的实际窗口（最准确）
-	if round == p.GetCurrentRound() && p.RoundOpenTime > 0 {
-		return p.RoundOpenTime, p.RoundCloseTime
+	if round == currentRound && roundOpen > 0 {
+		return roundOpen, roundClose
 	}
 
 	// 未来轮次：从当前轮结束时间开始按新周期递增
 	// 周期变更后 TotalOpenTime 不再是正确基准，必须用 RoundCloseTime 衔接
-	if round > p.GetCurrentRound() && p.RoundCloseTime > 0 {
-		cycleDur := int64(p.CycleMinutes) * 60 * 1000
-		offset := round - p.GetCurrentRound() - 1
-		openTime = p.RoundCloseTime + int64(offset)*cycleDur
+	if round > currentRound && roundClose > 0 {
+		cycleDur := int64(cycleMinutes) * 60 * 1000
+		offset := round - currentRound - 1
+		openTime = roundClose + int64(offset)*cycleDur
 		closeTime = openTime + cycleDur
-		if closeTime > p.TotalCloseTime {
-			closeTime = p.TotalCloseTime
+		if closeTime > totalClose {
+			closeTime = totalClose
 		}
 		return
 	}
 
 	// 历史轮次：用初始周期计算，避免周期变更后历史轮次显示时间漂移
-	cycleMinutes := p.CycleMinutes
-	if p.BaseCycleMinutes > 0 && round < p.GetCurrentRound() {
-		cycleMinutes = p.BaseCycleMinutes
+	cycle := cycleMinutes
+	if baseCycleMinutes > 0 && round < currentRound {
+		cycle = baseCycleMinutes
 	}
-	cycleDur := int64(cycleMinutes) * 60 * 1000
-	openTime = p.TotalOpenTime + int64(round-1)*cycleDur
+	cycleDur := int64(cycle) * 60 * 1000
+	openTime = totalOpen + int64(round-1)*cycleDur
 	closeTime = openTime + cycleDur
-	if closeTime > p.TotalCloseTime {
-		closeTime = p.TotalCloseTime
+	if closeTime > totalClose {
+		closeTime = totalClose
 	}
 	return
 }
@@ -152,14 +304,16 @@ func (p *PeriodicState) computeRoundWindow(round int32) (openTime, closeTime int
 // computeRoundAt 返回时间点 now 所属的轮次（从 1 开始）。
 // 按 (now - TotalOpenTime) / 周期时长 + 1 计算，并截断到活动有效轮次内。
 func (p *PeriodicState) computeRoundAt(now int64) int32 {
-	if p.CycleMinutes <= 0 {
+	cycleMinutes := p.GetCycleMinutes()
+	if cycleMinutes <= 0 {
 		return 1
 	}
-	cycleDur := int64(p.CycleMinutes) * 60 * 1000
-	if now <= p.TotalOpenTime {
+	cycleDur := int64(cycleMinutes) * 60 * 1000
+	totalOpen, _ := p.GetTotalTimes()
+	if now <= totalOpen {
 		return 1
 	}
-	round := int32((now-p.TotalOpenTime)/cycleDur) + 1
+	round := int32((now-totalOpen)/cycleDur) + 1
 	if max := p.maxRound(); round > max {
 		return max
 	}
@@ -168,26 +322,32 @@ func (p *PeriodicState) computeRoundAt(now int64) int32 {
 
 // maxRound 返回该活动可容纳的最大轮次号。
 func (p *PeriodicState) maxRound() int32 {
-	if p.CycleMinutes <= 0 {
+	cycleMinutes := p.GetCycleMinutes()
+	if cycleMinutes <= 0 {
 		return 1
 	}
-	span := p.TotalCloseTime - p.TotalOpenTime
+	totalOpen, totalClose := p.GetTotalTimes()
+	span := totalClose - totalOpen
 	if span <= 0 {
 		return 1
 	}
-	cycleDur := int64(p.CycleMinutes) * 60 * 1000
+	cycleDur := int64(cycleMinutes) * 60 * 1000
 	return int32((span-1)/cycleDur) + 1
 }
 
 // isRoundExpired 判断当前轮是否已到结束时间。
 // 仅由 tick goroutine 调用，RoundCloseTime 无需 atomic 保护。
 func (p *PeriodicState) isRoundExpired(now int64) bool {
-	return now >= p.RoundCloseTime
+	p.mu.RLock()
+	roundClose := p.RoundCloseTime
+	p.mu.RUnlock()
+	return now >= roundClose
 }
 
 // isActivityFinished 判断整个活动有效期是否结束。
 func (p *PeriodicState) isActivityFinished(now int64) bool {
-	return now >= p.TotalCloseTime
+	_, totalClose := p.GetTotalTimes()
+	return now >= totalClose
 }
 
 // nextAdvanceRound 返回本轮过期后应推进到的目标轮次，而不是固定 currentRound+1。
@@ -219,31 +379,61 @@ func (p *PeriodicState) advanceToRound(round int32) bool {
 		return false
 	}
 	open, close := p.computeRoundWindow(round)
-	if open >= p.TotalCloseTime {
+	_, totalClose := p.GetTotalTimes()
+	if open >= totalClose {
 		return false
 	}
+	p.mu.Lock()
 	p.RoundOpenTime = open
 	p.RoundCloseTime = close
+	p.mu.Unlock()
 	p.setCurrentRound(round)
 	return true
 }
 
-// ToSavedState 转换为用于持久化的 DAO 结构。
-func (p *PeriodicState) ToSavedState() engine.PeriodicSavedState {
-	return engine.PeriodicSavedState{
-		CycleMinutes:     p.CycleMinutes,
-		BaseCycleMinutes: p.BaseCycleMinutes,
-		TotalOpenTime:    p.TotalOpenTime,
-		TotalCloseTime:   p.TotalCloseTime,
+// AdvanceToRoundWindow 使用外部给定的当前轮窗口直接推进到指定轮次（多节点同步用：
+// 推进节点已在 Redis meta 中写入准确的轮窗口，落后节点应使用同一窗口而非本地重算）。
+// 目标轮不大于当前轮时返回 false；窗口非法时回退到 advanceToRound。
+func (p *PeriodicState) AdvanceToRoundWindow(round int32, open, close int64) bool {
+	if round <= p.GetCurrentRound() {
+		return false
+	}
+	if open <= 0 || close <= open {
+		return p.advanceToRound(round)
+	}
+	p.mu.Lock()
+	p.RoundOpenTime = open
+	p.RoundCloseTime = close
+	p.mu.Unlock()
+	p.setCurrentRound(round)
+	return true
+}
+
+// ToSavedState 转换为用于持久化的结构。
+func (p *PeriodicState) ToSavedState() SavedState {
+	p.mu.RLock()
+	cycleMinutes := p.CycleMinutes
+	baseCycleMinutes := p.BaseCycleMinutes
+	totalOpen := p.TotalOpenTime
+	totalClose := p.TotalCloseTime
+	roundOpen := p.RoundOpenTime
+	roundClose := p.RoundCloseTime
+	lastCleaned := p.lastCleanedRound
+	p.mu.RUnlock()
+	return SavedState{
+		CycleMinutes:     cycleMinutes,
+		BaseCycleMinutes: baseCycleMinutes,
+		TotalOpenTime:    totalOpen,
+		TotalCloseTime:   totalClose,
 		CurrentRound:     p.GetCurrentRound(),
-		RoundOpenTime:    p.RoundOpenTime,
-		RoundCloseTime:   p.RoundCloseTime,
-		LastCleanedRound: p.lastCleanedRound,
+		RoundOpenTime:    roundOpen,
+		RoundCloseTime:   roundClose,
+		LastCleanedRound: lastCleaned,
 	}
 }
 
 // StateFromSaved 从持久化结构和逻辑活动信息恢复 PeriodicState。
-func StateFromSaved(gameId int32, bizType string, actID int32, s engine.PeriodicSavedState) *PeriodicState {
+func StateFromSaved(gameId int32, bizType string, actID int32, s SavedState) *PeriodicState {
 	p := &PeriodicState{
 		GameID:           gameId,
 		BizType:          bizType,

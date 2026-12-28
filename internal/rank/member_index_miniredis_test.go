@@ -80,7 +80,7 @@ func TestRemoveUserEntriesKeepsOtherActivities(t *testing.T) {
 	const userID = int64(20001)
 
 	idx.Track(0, userID, MemberEntry{BizType: "target", ActID: 1, GroupID: 3})
-	idx.Track(0, userID, MemberEntry{BizType: "target", ActID: 2, GroupID: 4})  // 同 bizType 不同 actID
+	idx.Track(0, userID, MemberEntry{BizType: "target", ActID: 2, GroupID: 4}) // 同 bizType 不同 actID
 	idx.Track(0, userID, MemberEntry{BizType: "keeper", ActID: 1, GroupID: 5}) // 同 actID 不同 bizType
 
 	idx.RemoveUserEntries(0, "target", 1, map[int64]int32{userID: 3})

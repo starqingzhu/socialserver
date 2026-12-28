@@ -9,10 +9,11 @@ import (
 
 	"common/config"
 	"common/gameid"
+	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	"golib/gpool"
 	"golib/zaplog"
-	"socialserver/internal/rank/engine"
 	"socialserver/internal/rank/periodic"
 )
 
@@ -80,43 +81,12 @@ func (m *Manager) syncFromRedis(ctx context.Context) {
 // 无 gameId 前缀的旧格式（单游戏时代）已确认下线，直接判失败——对应的注册表成员
 // 早已随 coldDataTTL 滑动过期，不会出现。
 func parseBizId(bizId string) (gameId int32, bizType BizType, actID int32, round int32, ok bool) {
-	s := bizId
-	round = 0
-
-	// 解析轮次后缀 _r{N}
-	if idx := strings.LastIndex(s, "_r"); idx > 0 {
-		r, err := strconv.ParseInt(s[idx+2:], 10, 32)
-		if err == nil {
-			round = int32(r)
-			s = s[:idx]
-		}
-	}
-
-	// 解析多游戏前缀 g{gameId}_（必选项）
-	gameId = 0
-	if !strings.HasPrefix(s, "g") {
+	// S3：统一委托给 common/rank.ParseBizId，避免 manager 与 DAO 两份解析逻辑漂移。
+	p, parsed := commonrank.ParseBizId(bizId)
+	if !parsed {
 		return 0, "", 0, 0, false
 	}
-	idx := strings.Index(s, "_")
-	if idx <= 1 {
-		return 0, "", 0, 0, false
-	}
-	g, err := strconv.ParseInt(s[1:idx], 10, 32)
-	if err != nil {
-		return 0, "", 0, 0, false
-	}
-	gameId = int32(g)
-	s = s[idx+1:]
-
-	sep := strings.LastIndex(s, "_")
-	if sep <= 0 {
-		return 0, "", 0, 0, false
-	}
-	actIDInt, err := strconv.ParseInt(s[sep+1:], 10, 32)
-	if err != nil {
-		return 0, "", 0, 0, false
-	}
-	return gameId, BizType(s[:sep]), int32(actIDInt), round, true
+	return p.GameID, BizType(p.BizType), p.ActID, p.Round, true
 }
 
 // registerFromBizId 尝试把注册表发现的单个 bizId 注册为内存中的 Service（若尚未注册）。
@@ -163,17 +133,11 @@ func (m *Manager) registerFromBizId(ctx context.Context, bizId string, now int64
 		GameEndTime: gameEndTime,
 	}
 
-	if err := FillConfigFromFiles(gameid.GameId(gameId), bizType, &cfg); err != nil {
-		zaplog.LoggerSugar.Warnf("rank: syncFromRedis fill config %s: %v", bizKey, err)
-	}
-
-	service, err := m.buildService(ctx, bizType, cfg)
+	_, added, err := m.registerService(ctx, bizKey, bizType, cfg, registerOptions{fillFiles: true})
 	if err != nil {
 		zaplog.LoggerSugar.Warnf("rank: syncFromRedis create service %s: %v", bizKey, err)
 		return false
 	}
-
-	_, added := m.insertService(bizKey, bizType, service)
 	return added
 }
 
@@ -213,32 +177,28 @@ func (m *Manager) tryRecoverPeriodicFromRedis(ctx context.Context, roundBizId st
 		return // syncFromMongo 已恢复，无需降级
 	}
 
-	meta, ok := m.periodicHandler.GetPeriodicMetaFromRedis(logicalKey)
+	pk := m.periodicKind()
+	if pk == nil {
+		return
+	}
+	meta, ok := pk.handler.GetPeriodicMetaFromRedis(logicalKey)
 	if !ok {
 		return // Redis 元数据不存在（Redis 被清空）→ 依赖 syncFromMongo
 	}
 
-	curRound := m.periodicHandler.GetCurRoundFromRedis(logicalKey)
+	curRound := pk.handler.GetCurRoundFromRedis(logicalKey)
 	if curRound <= 0 {
 		curRound = 1
 	}
 
-	var roundOpen, roundClose int64
-	if meta.RoundOpenTime > 0 && meta.RoundCloseTime > 0 {
-		// 新格式：有准确的当前轮窗口（周期变更后也能正确恢复）
-		roundOpen = meta.RoundOpenTime
-		roundClose = meta.RoundCloseTime
-	} else {
-		// 旧格式降级：按原始周期从 TotalOpenTime 计算（仅对未变更周期的活动准确）
-		cycleDurMs := int64(meta.CycleMinutes) * 60 * 1000
-		roundOpen = meta.TotalOpenTime + int64(curRound-1)*cycleDurMs
-		roundClose = roundOpen + cycleDurMs
-		if roundClose > meta.TotalCloseTime {
-			roundClose = meta.TotalCloseTime
-		}
+	// meta 只接受 6 字段格式（带准确的当前轮窗口），周期变更后也能正确恢复。
+	if meta.RoundOpenTime <= 0 || meta.RoundCloseTime <= 0 {
+		return
 	}
+	roundOpen := meta.RoundOpenTime
+	roundClose := meta.RoundCloseTime
 
-	saved := engine.PeriodicSavedState{
+	saved := periodic.SavedState{
 		CycleMinutes:     meta.CycleMinutes,
 		BaseCycleMinutes: meta.BaseCycleMinutes,
 		TotalOpenTime:    meta.TotalOpenTime,
@@ -248,11 +208,22 @@ func (m *Manager) tryRecoverPeriodicFromRedis(ctx context.Context, roundBizId st
 		RoundCloseTime:   roundClose,
 	}
 	ps := periodic.StateFromSaved(gameId, string(bizType), actID, saved)
-	m.periodicHandler.SetState(logicalKey, ps)
-	m.periodicHandler.CleanupHistoricalRounds(ps)
-	if m.dao != nil {
-		if err := m.dao.SavePeriodicState(logicalKey, ps.ToSavedState()); err != nil {
-			zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis save periodic state %s: %v", logicalKey, err)
+	pk.handler.SetState(logicalKey, ps)
+	pk.handler.CleanupHistoricalRounds(ps)
+	// 多节点：Redis 里的元数据会在所有空节点上触发恢复路径，只有抢到恢复锁的节点负责落库，
+	// 避免重复写 Extra/文档以及轮次回退；锁 30s 过期，持锁节点崩溃后下次 sync 可重试。
+	recoverLock := rediskeys.GetRankPeriodicRecoverKey(logicalKey)
+	locked, _ := m.rdb.SetNX(recoverLock, "1", 30*time.Second)
+	psSaved := ps.ToSavedState()
+	psSetFields, psMaxFields := psSaved.ExtraMonotonicFields()
+	if locked && m.dao != nil {
+		// 文档已存在：只单调更新 Extra（不回退 currentRound/lastCleanedRound）。
+		// 文档缺失：先记下来，等下面用完整逻辑配置 + Extra 一次写入（upsert 先建文档再写配置
+		// 会留下缺 config 的残缺文档，且会让下面的 exists 检查误判为「已存在」）。
+		if _, exists, err := m.dao.LoadRankConfig(logicalKey); err == nil && exists {
+			if err := m.dao.UpdateRankConfigExtraMonotonic(logicalKey, psSetFields, psMaxFields); err != nil {
+				zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis save periodic state %s: %v", logicalKey, err)
+			}
 		}
 	}
 
@@ -263,11 +234,12 @@ func (m *Manager) tryRecoverPeriodicFromRedis(ctx context.Context, roundBizId st
 		OpenTime:    roundOpen,
 		CloseTime:   roundClose,
 		GameEndTime: roundClose,
-		RoundIndex:  curRound,
+		Scope:       periodic.RoundScope(curRound),
 	}
 	if err := FillConfigFromFiles(gameid.GameId(gameId), bizType, &cfg); err != nil {
 		zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis fill config %s: %v", logicalKey, err)
 	}
+	m.setServiceKind(logicalKey, RankTypePeriodic)
 	if _, err := m.RegisterRoundService(ctx, string(bizType), logicalKey, cfg); err != nil {
 		zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis register %s round=%d: %v", logicalKey, curRound, err)
 		return
@@ -277,22 +249,21 @@ func (m *Manager) tryRecoverPeriodicFromRedis(ctx context.Context, roundBizId st
 	// 补写一次，否则下次重启 syncFromMongo 依旧看不到它，活动会反复"消失"。
 	//
 	// 只在文档确实缺失时写：文档已存在说明它比 Redis 元数据更权威，
-	// 拿降级推断出的轮次去覆盖会让轮号倒退。overallCfg 是逻辑配置（RoundIndex=0、
+	// 拿降级推断出的轮次去覆盖会让轮号倒退。overallCfg 是逻辑配置（Scope=""、
 	// 时间用 Total* 而非本轮窗口），与 periodic.Handler.Register 的落库形状一致。
-	if m.dao != nil {
+	if locked && m.dao != nil {
 		if _, exists, err := m.dao.LoadRankConfig(logicalKey); err == nil && !exists {
 			overallCfg := engine.Config{
-				GameID:     gameId,
-				BizType:    string(bizType),
-				ActID:      actID,
-				OpenTime:   meta.TotalOpenTime,
-				CloseTime:  meta.TotalCloseTime,
-				RoundIndex: 0,
+				GameID:    gameId,
+				BizType:   string(bizType),
+				ActID:     actID,
+				OpenTime:  meta.TotalOpenTime,
+				CloseTime: meta.TotalCloseTime,
 			}
 			if err := FillConfigFromFiles(gameid.GameId(gameId), bizType, &overallCfg); err != nil {
 				zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis fill overall config %s: %v", logicalKey, err)
 			}
-			if err := m.dao.SaveRankConfigWithPeriodic(logicalKey, overallCfg, saved); err != nil {
+			if err := m.dao.SaveRankConfigWithMonotonicExtra(logicalKey, overallCfg, psSetFields, psMaxFields); err != nil {
 				zaplog.LoggerSugar.Warnf("rank: tryRecoverPeriodicFromRedis persist %s: %v", logicalKey, err)
 			}
 		}
@@ -315,6 +286,11 @@ func (m *Manager) warmUpAllServices(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, svc := range svcs {
 		s := svc
+		if gpool.Global == nil {
+			// 单测/未初始化协程池：退化为顺序执行，避免 nil pointer。
+			s.WarmUp(ctx)
+			continue
+		}
 		wg.Add(1)
 		if err := gpool.Global.SubmitWait(ctx, func() {
 			defer wg.Done()
@@ -386,17 +362,21 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 		if oldKey != "" && oldKey != key {
 			m.mu.Lock()
 			if oldSvc, ok := m.engineServices[oldKey]; ok {
-				delete(m.services, oldKey)
 				delete(m.engineServices, oldKey)
 				delete(existingKeys, oldKey)
-				m.services[key] = newBizServiceWrapper(bizType, oldSvc)
 				m.engineServices[key] = oldSvc
 			}
+			if t, ok := m.serviceKinds[oldKey]; ok {
+				delete(m.serviceKinds, oldKey)
+				m.serviceKinds[key] = t
+			}
 			m.mu.Unlock()
-			m.periodicHandler.RemoveState(oldKey)
+			if pk := m.periodicKind(); pk != nil {
+				pk.handler.RemoveState(oldKey)
+			}
 			if m.dao != nil {
-				if doc.Periodic != nil {
-					m.dao.SaveRankConfigWithPeriodic(key, cfg, *doc.Periodic)
+				if len(doc.Extra) > 0 {
+					m.dao.SaveRankConfigWithExtra(key, cfg, doc.Extra)
 				} else {
 					m.dao.SaveRankConfig(key, cfg)
 				}
@@ -420,78 +400,47 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 		existingSvc, exists := m.engineServices[key]
 		m.mu.RUnlock()
 
-		// 若文档含周期状态，恢复 PeriodicState（仅有效期内的活动）。
-		// 当本节点的内存状态落后于 MongoDB（另一节点已推进了轮次）时，强制刷新。
-		// 若服务已存在且为一次性（RoundIndex==0），跳过 periodic 状态恢复，
-		// 防止类型从 2→1 切换后 MongoDB 旧文档（异步删除尚未落盘）污染内存状态。
-		if doc.Periodic != nil {
-			if !exists || (existingSvc != nil && existingSvc.GetConfig().RoundIndex > 0) {
-				existing := m.periodicHandler.GetState(key)
-				if existing == nil || existing.GetCurrentRound() < doc.Periodic.CurrentRound {
-					ps := periodic.StateFromSaved(cfg.GameID, string(bizType), cfg.ActID, *doc.Periodic)
-					m.periodicHandler.SetState(key, ps)
-					// 清理历史轮次残留的 Redis 热数据（重启后 in-memory timer 已丢失）。
-					m.periodicHandler.CleanupHistoricalRounds(ps)
-					if err := m.dao.SavePeriodicState(key, ps.ToSavedState()); err != nil {
-						zaplog.LoggerSugar.Warnf("rank: syncFromMongo save periodic state %s: %v", key, err)
-					}
-				}
+		// 类型判定：文档 Extra 含周期状态即周期榜（文档是类型的事实来源）。
+		rankType := RankTypeOnce
+		if _, ok := periodic.SavedStateFromExtra(doc.Extra); ok {
+			rankType = RankTypePeriodic
+		}
+		// 类型 2→1 切换后旧文档（异步删除尚未落盘）仍含周期状态，而本节点内存里
+		// 已经是新的一次性服务（经创建广播注册，Scope 为空）：不能被旧文档误标为周期榜。
+		if exists && existingSvc != nil && rankType == RankTypePeriodic {
+			if _, isRound := periodic.ParseRoundScope(existingSvc.GetConfig().Scope); !isRound {
+				rankType = RankTypeOnce
 			}
+		}
+		m.setServiceKind(key, rankType)
+
+		// 恢复类型私有状态（周期榜：刷新 PeriodicState、替换落后轮次的服务；
+		// 若服务已存在且为一次性，跳过恢复，防止类型 2→1 切换后旧文档污染内存状态）。
+		kind := m.kindByType(rankType)
+		if kind != nil {
+			kind.RestoreFromDoc(ctx, key, cfg, doc.Extra, existingSvc)
 		}
 
 		if exists {
-			// 周期排行榜：检测是否另一节点已推进轮次，本节点服务落后需替换。
-			// syncFromMongo 已刷新了 PeriodicState，但 engineServices[key] 仍指向旧轮次服务，
-			// 导致 canUpdateScore 用旧 CloseTime 判断，误报 ErrInstanceClosed。
-			if doc.Periodic != nil && existingSvc != nil {
-				curIdx := existingSvc.GetConfig().RoundIndex
-				if curIdx > 0 && curIdx < doc.Periodic.CurrentRound {
-					existingCfg := existingSvc.GetConfig()
-					roundCfg := existingCfg
-					roundCfg.OpenTime = doc.Periodic.RoundOpenTime
-					roundCfg.CloseTime = doc.Periodic.RoundCloseTime
-					roundCfg.GameEndTime = doc.Periodic.RoundCloseTime
-					roundCfg.RoundIndex = doc.Periodic.CurrentRound
-					roundCfg.CreateTime = doc.Periodic.RoundOpenTime
-					if newSvc, replErr := m.ReplaceRoundService(ctx, string(bizType), key, roundCfg); replErr != nil {
-						zaplog.LoggerSugar.Warnf("rank: syncFromMongo replace stale periodic service %s round %d→%d: %v",
-							key, curIdx, doc.Periodic.CurrentRound, replErr)
-					} else {
-						zaplog.LoggerSugar.Infof("rank: syncFromMongo replaced stale periodic service %s round %d→%d",
-							key, curIdx, doc.Periodic.CurrentRound)
-						localNewSvc := newSvc
-						// 单点 WarmUp 可丢弃：池满时由后续懒加载/下一轮 syncLoop 兜底。
-						if err := gpool.Global.Submit(func() { localNewSvc.WarmUp(context.Background()) }); err != nil {
-							zaplog.LoggerSugar.Warnf("rank: syncFromMongo warmup submit failed key=%s: %v", key, err)
-						}
-					}
-				}
-			}
+			// 服务已存在：RestoreFromDoc 已在需要时替换落后的轮次服务，直接跳过注册。
 			continue
 		}
 
-		if cfg.RankCode == "" {
-			cfg.RankCode = periodic.FormatRankCode(cfg.GameID, string(bizType), cfg.ActID)
-		}
-		if err := FillConfigFromFiles(gameid.GameId(cfg.GameID), bizType, &cfg); err != nil {
-			zaplog.LoggerSugar.Warnf("rank: syncFromMongo fill config %s: %v", key, err)
-		}
-
-		// 周期排行榜：用当前轮的时间窗口替换整体活动时间
-		if doc.Periodic != nil {
-			cfg.OpenTime = doc.Periodic.RoundOpenTime
-			cfg.CloseTime = doc.Periodic.RoundCloseTime
-			cfg.GameEndTime = doc.Periodic.RoundCloseTime
-			cfg.RoundIndex = doc.Periodic.CurrentRound
-		}
-
-		service, err := m.buildService(ctx, bizType, cfg)
+		_, inserted, err := m.registerService(ctx, key, bizType, cfg, registerOptions{
+			fillFiles: true,
+			prepare: func(c *engine.Config) {
+				// 类型相关的配置改写（周期排行榜：把整体活动时间替换为当前轮时间窗口）
+				if kind != nil {
+					kind.PrepareServiceConfig(key, c)
+				}
+			},
+		})
 		if err != nil {
 			zaplog.LoggerSugar.Warnf("rank: sync create service %s: %v", key, err)
 			continue
 		}
-
-		if _, ok := m.insertService(key, bizType, service); ok {
+		if inserted {
+			m.setServiceKind(key, rankType)
 			added++
 		}
 	}
@@ -500,8 +449,10 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 	// 猜错的后果不对称：误删不可逆，误修复只是幂等地把内存态写回 MongoDB，下一轮还能再判一次。
 	// 因此按「活动是否仍在进行」区分，而不是见不到就删——见 docs/rank_optimization.md 第 09 条。
 	type repairEntry struct {
-		key string
-		cfg engine.Config
+		key      string
+		cfg      engine.Config
+		extra    map[string]any
+		periodic bool
 	}
 	repaired := 0
 	var toRepair []repairEntry
@@ -516,11 +467,24 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 			continue
 		}
 		cfg := svc.GetConfig()
-		if activityStillOpen(cfg, now) {
+		entry := repairEntry{key: key, cfg: cfg}
+		// 周期榜：内存里的服务配置是「当前轮」的 Scope/窗口，直接落库会把逻辑配置钉死在某轮
+		// 并丢失 Extra（轮次状态）。修复时改为逻辑配置（Scope=""、总时间）+ 周期 Extra。
+		if state := m.periodicState(key); state != nil {
+			open, close := state.GetTotalTimes()
+			entry.cfg = cfg
+			entry.cfg.OpenTime = open
+			entry.cfg.CloseTime = close
+			entry.cfg.GameEndTime = close
+			entry.cfg.Scope = ""
+			entry.extra = state.ToSavedState().ToExtra()
+			entry.periodic = true
+		}
+		if activityStillOpen(entry.cfg, now) {
 			// 活动仍在进行：MongoDB 缺失只可能是异步写被丢弃，绝不能当作已删除处理，
 			// 否则会与 tryRecoverPeriodicFromRedis / applyRankConfigDoc 的恢复路径形成
 			// 「30 秒后误删 → 下次又恢复 → 再次误删」的振荡。
-			toRepair = append(toRepair, repairEntry{key: key, cfg: cfg})
+			toRepair = append(toRepair, entry)
 			continue
 		}
 		toDelete = append(toDelete, key)
@@ -535,7 +499,19 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 			continue
 		}
 		zaplog.LoggerSugar.Warnf("rank: config %s missing in mongo, repairing (activity still open)", r.key)
-		if err := m.dao.SaveRankConfig(r.key, r.cfg); err != nil {
+		var err error
+		if r.periodic {
+			saved, ok := periodic.SavedStateFromExtra(r.extra)
+			if ok {
+				setFields, maxFields := saved.ExtraMonotonicFields()
+				err = m.dao.SaveRankConfigWithMonotonicExtra(r.key, r.cfg, setFields, maxFields)
+			} else {
+				err = m.dao.SaveRankConfigWithExtra(r.key, r.cfg, r.extra)
+			}
+		} else {
+			err = m.dao.SaveRankConfig(r.key, r.cfg)
+		}
+		if err != nil {
 			zaplog.LoggerSugar.Errorf("rank: repair rank config %s failed: %v", r.key, err)
 			continue
 		}
@@ -557,7 +533,6 @@ func (m *Manager) syncFromMongo(ctx context.Context) {
 				bizType: BizType(cfg.BizType),
 				actID:   cfg.ActID,
 			})
-			delete(m.services, key)
 			delete(m.engineServices, key)
 		}
 	}

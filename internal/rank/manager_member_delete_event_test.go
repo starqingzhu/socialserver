@@ -7,8 +7,8 @@ import (
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
-	"socialserver/internal/rank/engine"
 	"socialserver/internal/rank/periodic"
 
 	goredis "golib/redis"
@@ -31,10 +31,9 @@ func TestHandleMemberDeleteEventEvictsCache(t *testing.T) {
 		rdb:            rdb,
 		rankService:    commonrank.NewRedisService(rdb),
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 	}
-	m.periodicHandler = periodic.NewHandler(rdb, nil, m)
+	m.initKinds(rdb, nil)
 
 	now := time.Now().UnixMilli()
 	newSvc := func(gameId int32, actID int32) *engine.Service {

@@ -6,9 +6,9 @@ import (
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	goredis "golib/redis"
-	"socialserver/internal/rank/engine"
 
 	"github.com/alicebob/miniredis/v2"
 )
@@ -32,7 +32,6 @@ func newDefRecoveryManager(t *testing.T) (*Manager, *miniredis.Miniredis) {
 		rdb:            rdb,
 		rankService:    rs,
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 	}
 	rs.SetRankDefProvider(m.rankDefFromMemory)

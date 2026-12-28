@@ -3,13 +3,14 @@ package rankservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	goredis "golib/redis"
-	"socialserver/internal/rank/engine"
 
 	"github.com/alicebob/miniredis/v2"
 )
@@ -18,31 +19,32 @@ import (
 // 断言方式统一为「IO 卡住时 m.mu 仍可被独占获取」——只有真的把 IO 挪到锁外，
 // 这条断言才成立；若哪天有人把 IO 挪回锁内，测试会超时失败而不是安静地慢下去。
 
-// blockingRankService 是一个会把 GetMemberRank 卡在 channel 上的 RankBizService，
-// 用来把「IO 进行中」这个瞬间拉长到可以被外部观察。
+// blockingRankService 内嵌真实 RedisService，只把 GetMemRank 卡在 channel 上，
+// 用来把「IO 进行中」这个瞬间拉长到可以被外部观察（S2 删除 RankBizService 薄包装后，
+// 阻塞点下沉到 commonrank.Service 的 GetMemRank）。
 type blockingRankService struct {
-	entered chan struct{} // 进入 GetMemberRank 时关闭
-	release chan struct{} // 关闭后 GetMemberRank 才返回
+	commonrank.Service
+	entered chan struct{} // 进入 GetMemRank 时关闭
+	release chan struct{} // 关闭后 GetMemRank 才返回
+	once    sync.Once
+	armed   atomic.Bool // 初始化（UpsertScore）阶段不阻塞，置位后才阻塞
 }
 
-func newBlockingRankService() *blockingRankService {
+func newBlockingRankService(rdb *goredis.Redis) *blockingRankService {
 	return &blockingRankService{
+		Service: commonrank.NewRedisService(rdb),
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
 }
 
-func (b *blockingRankService) BizType() string { return "blocking" }
-
-func (b *blockingRankService) GetMemberRank(ctx context.Context, userID int64) (*commonrank.RankMemberSnapshot, int32, error) {
-	close(b.entered)
-	<-b.release
-	return &commonrank.RankMemberSnapshot{MemberId: userID, Rank: 1}, 1, nil
+func (b *blockingRankService) GetMemRank(ctx context.Context, instanceID string, memberID int64) (*commonrank.RankMemberSnapshot, error) {
+	if b.armed.Load() {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return b.Service.GetMemRank(ctx, instanceID, memberID)
 }
-
-func (b *blockingRankService) Tick(ctx context.Context, now int64) error { return nil }
-func (b *blockingRankService) IsSettled() bool                           { return false }
-func (b *blockingRankService) NeedsTick(now int64) bool                   { return true }
 
 // mustAcquireManagerLock 断言在当前协程之外，m.mu 可以被独占获取。
 // 之所以用写锁而不是读锁：读锁与其他读者共存，证明不了「锁已释放」。
@@ -66,15 +68,47 @@ func mustAcquireManagerLock(t *testing.T, m *Manager, what string) {
 // 改之前它是 defer RUnlock 包住整个循环的，一个用户的 GM 查询会把 N 次 Redis 往返
 // 全压在注册表读锁上，而注册/删除服务要拿写锁。
 func TestGetMemberRankEntriesDoesNotHoldLockDuringIO(t *testing.T) {
-	blocking := newBlockingRankService()
+	mr := miniredis.RunT(t)
+	rdb := goredis.NewRedis(&goredis.RedisConfig{RedisAddrs: []string{mr.Addr()}})
+	if rdb == nil {
+		t.Fatalf("miniredis client: NewRedis returned nil for addr %s", mr.Addr())
+	}
+	blocking := newBlockingRankService(rdb)
 	idx := NewMemberIndex(nil, 0) // 内存模式：Lookup 不需要 Redis
 	const userID = int64(60001)
+
+	now := time.Now().UnixMilli()
+	svc, err := engine.NewService(blocking, engine.Config{
+		BizType:       "blocking",
+		ActID:         1,
+		RankCode:      "blocking_score_1",
+		RankPeopleNum: 10,
+		OpenTime:      now - int64(time.Hour/time.Millisecond),
+		CloseTime:     now + int64(time.Hour/time.Millisecond),
+	}, rdb, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	def := commonrank.Rank{
+		RankCode:       "blocking_score_1",
+		RankName:       "blocking",
+		ScoreOrder:     commonrank.ScoreOrderDesc,
+		TieBreakPolicy: commonrank.TieBreakPolicyFirstEnter,
+		CreateTime:     now,
+		UpdateTime:     now,
+	}
+	if err := blocking.Service.RegisterRank(context.Background(), def); err != nil {
+		t.Fatalf("RegisterRank: %v", err)
+	}
+	if _, err := svc.UpsertScore(context.Background(), userID, 100, now, nil); err != nil {
+		t.Fatalf("UpsertScore: %v", err)
+	}
+	blocking.armed.Store(true)
 	idx.Track(0, userID, MemberEntry{BizType: "blocking", ActID: 1, GroupID: 1})
 
 	m := &Manager{
 		memberIndex:    idx,
-		services:       map[string]RankBizService{NewGameBizKey(0, "blocking", 1).String(): blocking},
-		engineServices: map[string]*engine.Service{},
+		engineServices: map[string]*engine.Service{NewGameBizKey(0, "blocking", 1).String(): svc},
 	}
 
 	done := make(chan struct{})
@@ -118,7 +152,6 @@ func TestConcurrentRegisterEngineReturnsSingleInstance(t *testing.T) {
 		rdb:            rdb,
 		rankService:    commonrank.NewRedisService(rdb),
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 	}
 
@@ -180,7 +213,6 @@ func TestRegisterEngineSecondCallIsNoop(t *testing.T) {
 		rdb:            rdb,
 		rankService:    commonrank.NewRedisService(rdb),
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 	}
 	now := time.Now().UnixMilli()

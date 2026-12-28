@@ -7,29 +7,43 @@ import (
 	"time"
 
 	commonrank "common/rank"
+	"common/rank/engine"
 	"golib/gpool"
-	"socialserver/internal/rank/engine"
 	"socialserver/internal/rank/periodic"
 )
 
-// fakeBizService is a minimal RankBizService for exercising tickServices'
-// pool-based fan-out (docs/rank_optimization.md 第 04 条) without a real engine.Service.
-type fakeBizService struct {
-	bizType   string
+// countingFiller 是一个 FillerDriver 替身：TickAll 被调用时累加计数。
+// 用真实 engine.Service + 注入替身驱动来驱动 tickServices 的协程池扇出
+// （S2 删除了 RankBizService 薄包装后，tickServices 直接遍历 engineServices）。
+type countingFiller struct {
 	tickCalls int32
-	skipTick  bool // true 时 NeedsTick 返回 false，模拟"已结算且无机器人"的空转服务
+	enabled   bool
 }
 
-func (f *fakeBizService) BizType() string { return f.bizType }
-func (f *fakeBizService) GetMemberRank(ctx context.Context, userID int64) (*commonrank.RankMemberSnapshot, int32, error) {
-	return nil, 0, nil
+func (f *countingFiller) Enabled() bool                                    { return f.enabled }
+func (f *countingFiller) Spawn(context.Context, int32, int32, int64) error { return nil }
+func (f *countingFiller) TickAll(context.Context, int64)                   { atomic.AddInt32(&f.tickCalls, 1) }
+func (f *countingFiller) PlannedCount(int32) int32                         { return 0 }
+func (f *countingFiller) ConfigChanged(any)                                {}
+
+// newFillerService 构造一个 degraded（rdb=nil）的 engine.Service，其 tick 行为由注入的驱动决定。
+func newFillerService(t *testing.T, filler *countingFiller) *engine.Service {
+	t.Helper()
+	now := time.Now().UnixMilli()
+	cfg := engine.Config{
+		BizType:       "fake",
+		ActID:         1,
+		RankCode:      "fake_score_1",
+		RankPeopleNum: 10,
+		OpenTime:      now - int64(time.Hour/time.Millisecond),
+		CloseTime:     now + int64(time.Hour/time.Millisecond),
+	}
+	svc, err := engine.NewService(fakeRankService{}, cfg, nil, nil, engine.WithFillerDriver(filler))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc
 }
-func (f *fakeBizService) Tick(ctx context.Context, now int64) error {
-	atomic.AddInt32(&f.tickCalls, 1)
-	return nil
-}
-func (f *fakeBizService) IsSettled() bool         { return false }
-func (f *fakeBizService) NeedsTick(now int64) bool { return !f.skipTick }
 
 // fakeRankService is a stub commonrank.Service that satisfies engine.NewService's
 // non-nil check. Its methods are never actually invoked in these tests: a degraded
@@ -58,14 +72,14 @@ func TestTickServicesRunsAllViaPoolEvenWhenPoolSmallerThanBatch(t *testing.T) {
 	withTestPool(t, 2, 1)
 
 	m := &Manager{
-		services:        make(map[string]RankBizService),
-		periodicHandler: periodic.NewHandler(nil, nil, nil),
+		engineServices: make(map[string]*engine.Service),
+		kinds:          map[int32]RankKind{RankTypeOnce: &onceKind{}, RankTypePeriodic: &periodicKind{handler: periodic.NewHandler(nil, nil, nil)}},
 	}
-	fakes := make([]*fakeBizService, 5)
+	fakes := make([]*countingFiller, 5)
 	for i := range fakes {
-		f := &fakeBizService{bizType: "fake"}
+		f := &countingFiller{enabled: true}
 		fakes[i] = f
-		m.services[string(rune('a'+i))] = f
+		m.engineServices[string(rune('a'+i))] = newFillerService(t, f)
 	}
 
 	done := make(chan struct{})
@@ -94,13 +108,13 @@ func TestTickServicesPrefilterSkipsIdleServices(t *testing.T) {
 	withTestPool(t, 4, 8)
 
 	m := &Manager{
-		services:        make(map[string]RankBizService),
-		periodicHandler: periodic.NewHandler(nil, nil, nil),
+		engineServices: make(map[string]*engine.Service),
+		kinds:          map[int32]RankKind{RankTypeOnce: &onceKind{}, RankTypePeriodic: &periodicKind{handler: periodic.NewHandler(nil, nil, nil)}},
 	}
-	idle := &fakeBizService{bizType: "idle", skipTick: true}
-	active := &fakeBizService{bizType: "active"}
-	m.services["a"] = idle
-	m.services["b"] = active
+	idle := &countingFiller{enabled: false}
+	active := &countingFiller{enabled: true}
+	m.engineServices["a"] = newFillerService(t, idle)
+	m.engineServices["b"] = newFillerService(t, active)
 
 	m.tickServices(context.Background(), time.Now().UnixMilli())
 
@@ -127,14 +141,14 @@ func TestTickServicesSkipsWhenPoolSaturatedPastTimeout(t *testing.T) {
 	}
 
 	m := &Manager{
-		services:        make(map[string]RankBizService),
-		periodicHandler: periodic.NewHandler(nil, nil, nil),
+		engineServices: make(map[string]*engine.Service),
+		kinds:          map[int32]RankKind{RankTypeOnce: &onceKind{}, RankTypePeriodic: &periodicKind{handler: periodic.NewHandler(nil, nil, nil)}},
 	}
-	fakes := make([]*fakeBizService, 2)
+	fakes := make([]*countingFiller, 2)
 	for i := range fakes {
-		f := &fakeBizService{bizType: "fake"}
+		f := &countingFiller{enabled: true}
 		fakes[i] = f
-		m.services[string(rune('a'+i))] = f
+		m.engineServices[string(rune('a'+i))] = newFillerService(t, f)
 	}
 
 	start := time.Now()
@@ -167,8 +181,8 @@ func TestTickServicesSkipsWhenPoolSaturatedPastTimeout(t *testing.T) {
 func TestTickServicesNoServicesStillRunsPeriodic(t *testing.T) {
 	withTestPool(t, 2, 1)
 	m := &Manager{
-		services:        make(map[string]RankBizService),
-		periodicHandler: periodic.NewHandler(nil, nil, nil),
+		engineServices: make(map[string]*engine.Service),
+		kinds:          map[int32]RankKind{RankTypeOnce: &onceKind{}, RankTypePeriodic: &periodicKind{handler: periodic.NewHandler(nil, nil, nil)}},
 	}
 	// 不应 panic 或阻塞：无 service 时应直接跳过池提交，仍走 tickPeriodicActivities。
 	m.tickServices(context.Background(), time.Now().UnixMilli())

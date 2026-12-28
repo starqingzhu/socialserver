@@ -8,12 +8,11 @@ import (
 
 	"common/gameid"
 	commonrank "common/rank"
+	"common/rank/engine"
 	rediskeys "common/redis"
 	"golib/gpool"
 	goredis "golib/redis"
 	"golib/zaplog"
-	"socialserver/internal/rank/engine"
-	"socialserver/internal/rank/once"
 	"socialserver/internal/rank/periodic"
 )
 
@@ -36,16 +35,16 @@ const (
 )
 
 type Manager struct {
-	mu              sync.RWMutex
-	wg              sync.WaitGroup
-	rdb             *goredis.Redis
-	dao             *engine.DAO
-	rankService     commonrank.Service
-	memberIndex     *MemberIndex
-	services        map[string]RankBizService
-	engineServices  map[string]*engine.Service
-	periodicHandler *periodic.Handler
-	stopCh          chan struct{}
+	mu             sync.RWMutex
+	wg             sync.WaitGroup
+	rdb            *goredis.Redis
+	dao            *engine.DAO
+	rankService    commonrank.Service
+	memberIndex    *MemberIndex
+	engineServices map[string]*engine.Service
+	serviceKinds   map[string]int32   // 逻辑键 → 排行榜类型（统一事实来源）
+	kinds          map[int32]RankKind // 类型编号 → 策略
+	stopCh         chan struct{}
 }
 
 var globalManager *Manager
@@ -61,17 +60,16 @@ func InitGlobalManager(rdb *goredis.Redis, dbName string) error {
 		dao:            dao,
 		rankService:    rs,
 		memberIndex:    NewMemberIndex(rdb, memberIndexTTL),
-		services:       make(map[string]RankBizService),
 		engineServices: make(map[string]*engine.Service),
 		stopCh:         make(chan struct{}),
 	}
 	// 必须在建好 manager 之后立刻注入：rank:def 一旦到期，RedisService 内部（BatchUpsertScore /
 	// loadMembersWithDef 直接调 GetRank）会零 IO 重建，进程外的装饰器拦不住这条热路径（缺陷 1）。
 	rs.SetRankDefProvider(manager.rankDefFromMemory)
-	manager.periodicHandler = periodic.NewHandler(rdb, dao, manager)
+	manager.initKinds(rdb, dao)
 	// 注入动态周期读取器：配置文件变更后，下一期自动生效。
 	// 使用活动自身的 gameId 读取对应游戏的配置，避免多游戏迁移后 gameId=0 的公共配置失效。
-	manager.periodicHandler.SetCycleProvider(func(gameId int32, bizType string) (int32, bool) {
+	manager.setCycleProvider(func(gameId int32, bizType string) (int32, bool) {
 		_, cm, err := LoadRankTypeAndCycle(gameid.GameId(gameId), BizType(bizType))
 		if err != nil {
 			return 0, false
@@ -134,20 +132,24 @@ func (m *Manager) Close() {
 	}
 	close(m.stopCh)
 	m.wg.Wait() // 等所有后台 goroutine 退出，再关闭 Redis/MongoDB
-	m.periodicHandler.Clear()
+	if ph := m.periodicHandler(); ph != nil {
+		ph.Clear()
+	}
+	m.dao.Close() // 刷新剩余积分写入并停止合并刷新 goroutine
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.services = make(map[string]RankBizService)
 	m.engineServices = make(map[string]*engine.Service)
+	m.serviceKinds = make(map[string]int32)
 	zaplog.LoggerSugar.Infof("rank global manager closed")
 }
 
 func (m *Manager) startBackground() {
-	m.wg.Add(5)
+	m.wg.Add(6)
 	go func() { defer m.wg.Done(); m.tickLoop() }()
 	go func() { defer m.wg.Done(); m.syncLoop() }()
 	go func() { defer m.wg.Done(); m.subscribeDeleteEvents() }()
 	go func() { defer m.wg.Done(); m.subscribeCreateEvents() }()
+	go func() { defer m.wg.Done(); m.subscribeUpdateEvents() }()
 	go func() { defer m.wg.Done(); m.subscribeMemberDeleteEvents() }()
 }
 
@@ -207,9 +209,9 @@ func (m *Manager) refreshServiceConfigs() {
 		if err := FillConfigFromFiles(gameid.GameId(cfg.GameID), BizType(cfg.BizType), &updateCfg); err != nil {
 			continue
 		}
-		// UpdateConfig 内部过滤零值，只更新非零字段；
-		// 时间字段（OpenTime/CloseTime/GameEndTime）来自 MongoDB，此处为 0 不会覆盖。
-		svc.UpdateConfig(updateCfg)
+		// 只把文件加载出来的非零字段作为显式补丁提交；
+		// 时间字段（OpenTime/CloseTime/GameEndTime）来自 MongoDB，此处不包含。
+		svc.UpdateConfig(engine.PatchFromConfig(updateCfg))
 		refreshed++
 	}
 	if refreshed > 0 {
@@ -222,12 +224,7 @@ func (m *Manager) refreshServiceConfigs() {
 // 池满时无界阻塞会让 tickLoop 的消费 goroutine 错过下一次 tick（ticker channel 容量为 1，静默丢弃），
 // 见待办 F。超时只影响"入队等待"，已入队任务仍用原始 ctx 执行完整 Tick，不会被提前取消。
 func (m *Manager) tickServices(ctx context.Context, now int64) {
-	m.mu.RLock()
-	svcs := make([]RankBizService, 0, len(m.services))
-	for _, svc := range m.services {
-		svcs = append(svcs, svc)
-	}
-	m.mu.RUnlock()
+	svcs := m.snapshotServices()
 	if len(svcs) == 0 {
 		m.tickPeriodicActivities(ctx, now)
 		return
@@ -244,6 +241,13 @@ func (m *Manager) tickServices(ctx context.Context, now int64) {
 			continue
 		}
 		submitted++
+		if gpool.Global == nil {
+			// 单测/未初始化协程池：直接执行，避免 nil pointer。
+			if err := s.Tick(ctx, now); err != nil {
+				zaplog.LoggerSugar.Warnf("rank: tick service error: %v", err)
+			}
+			continue
+		}
 		wg.Add(1)
 		if err := gpool.Global.SubmitWaitTimeout(ctx, func() {
 			defer wg.Done()
@@ -260,12 +264,6 @@ func (m *Manager) tickServices(ctx context.Context, now int64) {
 	}
 
 	m.tickPeriodicActivities(ctx, now) // 仍在全部 Tick 完成后执行
-}
-
-// newBizServiceWrapper 为周期排行榜创建业务服务适配器。
-// 所有周期排行榜类型（balloon、egg、camper_competition 等）共用同一个通用实现。
-func newBizServiceWrapper(bizType BizType, svc *engine.Service) RankBizService {
-	return once.NewBizService(string(bizType), svc)
 }
 
 // rankDefFor 是 rank:def 的**唯一构造器**：注册路径与恢复路径共用同一份（缺陷 1）。
@@ -323,12 +321,69 @@ func (m *Manager) snapshotServices() []*engine.Service {
 	return svcs
 }
 
+// registerOptions 控制 registerService 的行为（S1）。
+type registerOptions struct {
+	replace   bool                    // true 无条件替换已存在的服务（轮次推进用）
+	fillFiles bool                    // 从 RankBase/RobotRank/RobotName 文件填充配置
+	prepare   func(*engine.Config)    // 可选：在补齐默认值/文件填充之后、构造 Service 之前改写配置
+	persist   func(cfg engine.Config) // 仅在本次确实插入/替换后调用；nil 不落库
+}
+
+// normalizeServiceConfig 统一补齐服务配置的默认字段（S1）：
+// BizType/RankCode 默认值、CreateTime 默认值、可选的文件配置填充。
+func normalizeServiceConfig(cfg engine.Config, bizType BizType, fillFiles bool) engine.Config {
+	if cfg.BizType == "" {
+		cfg.BizType = string(bizType)
+	}
+	if cfg.RankCode == "" {
+		cfg.RankCode = periodic.FormatRankCode(cfg.GameID, string(bizType), cfg.ActID)
+	}
+	if cfg.CreateTime == 0 {
+		cfg.CreateTime = time.Now().UnixMilli()
+	}
+	if fillFiles {
+		if err := FillConfigFromFiles(gameid.GameId(cfg.GameID), bizType, &cfg); err != nil {
+			zaplog.LoggerSugar.Warnf("rank: fill config bizType=%s actID=%d: %v", bizType, cfg.ActID, err)
+		}
+	}
+	return cfg
+}
+
+// registerService 是服务注册的统一原语（S1）：补齐配置 → 构造 Service → 插入/替换注册表 → 按需落库。
+// 返回 (service, inserted, error)。inserted=false 表示服务已存在且未替换（返回既有实例）。
+func (m *Manager) registerService(ctx context.Context, key string, bizType BizType, cfg engine.Config, opts registerOptions) (*engine.Service, bool, error) {
+	cfg = normalizeServiceConfig(cfg, bizType, opts.fillFiles)
+	if !opts.replace {
+		m.mu.RLock()
+		existing, ok := m.engineServices[key]
+		m.mu.RUnlock()
+		if ok {
+			return existing, false, nil
+		}
+	}
+	if opts.prepare != nil {
+		opts.prepare(&cfg)
+	}
+	svc, err := m.buildService(ctx, bizType, cfg)
+	if err != nil {
+		return nil, false, err
+	}
+	var stored *engine.Service
+	inserted := true
+	if opts.replace {
+		m.forceInsertService(key, svc)
+		stored = svc
+	} else {
+		stored, inserted = m.insertService(key, svc)
+	}
+	if inserted && opts.persist != nil {
+		opts.persist(cfg)
+	}
+	return stored, inserted, nil
+}
+
 func (m *Manager) registerEngine(ctx context.Context, gameId int32, bizType BizType, cfg engine.Config) (*engine.Service, error) {
 	cfg.GameID = gameId
-	if cfg.RankCode == "" {
-		cfg.RankCode = periodic.FormatRankCode(gameId, string(bizType), cfg.ActID)
-	}
-
 	key := NewGameBizKey(gameId, bizType, cfg.ActID).String()
 
 	// 快速路径：已存在则直接返回，不进任何 IO。
@@ -339,25 +394,19 @@ func (m *Manager) registerEngine(ctx context.Context, gameId int32, bizType BizT
 		return existing, nil
 	}
 
-	if cfg.CreateTime == 0 {
-		cfg.CreateTime = time.Now().UnixMilli()
+	svc, _, err := m.registerService(ctx, key, bizType, cfg, registerOptions{
+		persist: func(cfg engine.Config) {
+			if m.dao != nil {
+				if err := m.dao.SaveRankConfig(key, cfg); err != nil {
+					zaplog.LoggerSugar.Errorf("rank: persist rank config %s to mongodb failed: %v", key, err)
+				}
+			}
+		},
+	})
+	if err == nil {
+		m.setServiceKind(key, RankTypeOnce)
 	}
-
-	// Redis 与 Mongo 的 IO 全部放在锁外（待办 C）。这里必然可能做重复工作
-	// （两个节点/两个协程同时走到这里会各造一份 Service），但构造本身无副作用：
-	// 真正的注册是 insertService 的二次检查，输的一方返回赢家插入的那个实例。
-	service, err := m.buildService(ctx, bizType, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	stored, inserted := m.insertService(key, bizType, service)
-	if inserted && m.dao != nil {
-		if err := m.dao.SaveRankConfig(key, cfg); err != nil {
-			zaplog.LoggerSugar.Errorf("rank: persist rank config %s to mongodb failed: %v", key, err)
-		}
-	}
-	return stored, nil
+	return svc, err
 }
 
 // buildService 是 engine.Service 的**唯一构造出口**：rank:def 注册、onMemberJoin 闭包、
@@ -380,31 +429,52 @@ func (m *Manager) buildService(ctx context.Context, bizType BizType, cfg engine.
 			GroupID: groupID,
 		})
 	}
-	return engine.NewService(m.rankService, cfg, m.rdb, m.dao,
-		engine.WithOnMemberJoin(onMemberJoin), engine.WithRankDef(def))
+	onMemberJoinBatch := func(members map[int64]int32) {
+		entries := make(map[int64]MemberEntry, len(members))
+		for userID, groupID := range members {
+			entries[userID] = MemberEntry{
+				BizType: bizType,
+				ActID:   actID,
+				GroupID: groupID,
+			}
+		}
+		m.memberIndex.TrackBatch(gameId, entries)
+	}
+	svc, err := engine.NewService(m.rankService, cfg, m.rdb, m.dao,
+		engine.WithOnMemberJoin(onMemberJoin), engine.WithOnMemberJoinBatch(onMemberJoinBatch), engine.WithRankDef(def))
+	if err != nil {
+		return nil, err
+	}
+	// S7：活动时间写入 Redis 原在 NewService 构造函数内隐式执行，现由构造出口显式调用一次。
+	svc.SaveActivityTimes()
+	return svc, nil
 }
 
-// insertService 把 svc 注册到 services / engineServices 两张表。
+// insertService 把 svc 注册到 engineServices。
 // 写锁内二次检查：已存在时返回既有实例与 inserted=false（调用方必须丢弃自己造的副本，
 // 两个调用方各自持有一份 Service 会让内存状态从此分叉）；成功插入返回 svc 与 inserted=true。
-func (m *Manager) insertService(key string, bizType BizType, svc *engine.Service) (stored *engine.Service, inserted bool) {
+func (m *Manager) insertService(key string, svc *engine.Service) (stored *engine.Service, inserted bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.engineServices[key]; ok {
 		return existing, false
 	}
-	m.services[key] = newBizServiceWrapper(bizType, svc)
 	m.engineServices[key] = svc
 	return svc, true
 }
 
 // forceInsertService 无条件用 svc 覆盖 key 指向的服务（不做存在检查）。
 // 仅供轮次推进使用：必须把 logicalKey 重定向到新一轮的 engine.Service。
-func (m *Manager) forceInsertService(key string, bizType BizType, svc *engine.Service) {
+func (m *Manager) forceInsertService(key string, svc *engine.Service) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.services[key] = newBizServiceWrapper(bizType, svc)
 	m.engineServices[key] = svc
+	if m.serviceKinds == nil {
+		m.serviceKinds = make(map[string]int32)
+	}
+	if _, ok := m.serviceKinds[key]; !ok {
+		m.serviceKinds[key] = RankTypeOnce
+	}
 }
 
 // IsRankTrulyNotFound 判断排行榜是否确实不存在（而非仅从 Redis/MongoDB 未加载到内存）。
@@ -417,7 +487,7 @@ func (m *Manager) IsRankTrulyNotFound(gameId int32, bizType BizType, actID int32
 	if m.GetEngineService(gameId, bizType, actID) != nil {
 		return false
 	}
-	if m.GetPeriodicState(gameId, bizType, actID) != nil {
+	if m.periodicState(NewGameBizKey(gameId, bizType, actID).String()) != nil {
 		return false
 	}
 
@@ -432,14 +502,9 @@ func (m *Manager) IsRankTrulyNotFound(gameId int32, bizType BizType, actID int32
 	return true
 }
 
-// GetService 返回指定业务类型和活动ID的通用服务接口。
-func (m *Manager) GetService(gameId int32, bizType BizType, actID int32) RankBizService {
-	if m == nil {
-		return nil
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.services[NewGameBizKey(gameId, bizType, actID).String()]
+// GetService 返回指定业务类型和活动ID的引擎服务（等价于 GetEngineService）。
+func (m *Manager) GetService(gameId int32, bizType BizType, actID int32) *engine.Service {
+	return m.GetEngineService(gameId, bizType, actID)
 }
 
 // GetEngineService 返回底层引擎服务，供 handler 直接调用排行榜操作。
@@ -463,36 +528,25 @@ func (m *Manager) Register(ctx context.Context, gameId int32, bizType BizType, c
 		return err
 	}
 
-	rankType, cycleMinutes, err := LoadRankTypeAndCycle(gameid.GameId(gameId), bizType)
+	rankType, _, err := LoadRankTypeAndCycle(gameid.GameId(gameId), bizType)
 	if err != nil {
 		return err
 	}
 
 	key := NewGameBizKey(gameId, bizType, cfg.ActID).String()
-
-	if rankType == RankTypePeriodic {
-		if err := m.periodicHandler.Register(ctx, string(bizType), key, cfg, cycleMinutes); err != nil {
-			return err
-		}
-		var ps *engine.PeriodicSavedState
-		if state := m.periodicHandler.GetState(key); state != nil {
-			saved := state.ToSavedState()
-			ps = &saved
-		}
-		m.publishRankCreate(key, cfg, ps)
-		return nil
+	kind := m.kindByType(rankType)
+	if kind == nil {
+		return fmt.Errorf("unsupported rank type %d for bizType=%s", rankType, bizType)
 	}
-
-	_, err = m.registerEngine(ctx, gameId, bizType, cfg)
-	if err != nil {
+	if err := kind.Register(ctx, key, cfg); err != nil {
 		return err
 	}
-	m.publishRankCreate(key, cfg, nil)
+	m.setServiceKind(key, rankType)
 	return nil
 }
 
 // UpdateService 按业务类型更新排行榜配置。
-func (m *Manager) UpdateService(gameId int32, bizType BizType, actID int32, cfg engine.Config) error {
+func (m *Manager) UpdateService(gameId int32, bizType BizType, actID int32, patch engine.ConfigPatch) error {
 	if m == nil {
 		return fmt.Errorf("rank manager is nil")
 	}
@@ -504,7 +558,38 @@ func (m *Manager) UpdateService(gameId int32, bizType BizType, actID int32, cfg 
 		return fmt.Errorf("service not found: %s", key)
 	}
 
-	svc.UpdateConfig(cfg)
+	// 周期榜：patch 里的时间字段是活动总时间，不能直接覆盖当前轮服务窗口；
+	// 只把非时间字段应用到服务，总时间同步进 PeriodicState 并持久化为逻辑配置 + Extra。
+	if state := m.periodicState(key); state != nil {
+		svcPatch := patch
+		svcPatch.OpenTime, svcPatch.CloseTime, svcPatch.GameEndTime = nil, nil, nil
+		svc.UpdateConfig(svcPatch)
+		state.ApplyTotalTimes(patch.OpenTime, patch.CloseTime, patch.GameEndTime)
+		totalOpen, totalClose := state.GetTotalTimes()
+
+		logicalCfg := svc.GetConfig()
+		logicalCfg.OpenTime = totalOpen
+		logicalCfg.CloseTime = totalClose
+		logicalCfg.GameEndTime = totalClose
+		logicalCfg.Scope = ""
+		saved := state.ToSavedState()
+		setFields, maxFields := saved.ExtraMonotonicFields()
+		extra := saved.ToExtra()
+
+		if m.dao != nil {
+			if err := m.dao.SaveRankConfigWithMonotonicExtra(key, logicalCfg, setFields, maxFields); err != nil {
+				zaplog.LoggerSugar.Errorf("rank: persist periodic rank config %s to mongodb failed: %v", key, err)
+			}
+		}
+		if ph := m.periodicHandler(); ph != nil {
+			ph.SyncMeta(key)
+		}
+		// 广播逻辑配置（不含当前轮 Scope/窗口）+ 周期状态：其他节点同步总时间并刷新 meta。
+		m.publishRankUpdate(key, logicalCfg, extra)
+		return nil
+	}
+
+	svc.UpdateConfig(patch)
 	updated := svc.GetConfig()
 
 	if m.dao != nil {
@@ -512,6 +597,7 @@ func (m *Manager) UpdateService(gameId int32, bizType BizType, actID int32, cfg 
 			zaplog.LoggerSugar.Errorf("rank: persist rank config %s to mongodb failed: %v", key, err)
 		}
 	}
+	m.publishRankUpdate(key, updated, nil)
 	return nil
 }
 
@@ -525,12 +611,16 @@ func (m *Manager) RemoveService(gameId int32, bizType BizType, actID int32) erro
 	m.mu.Lock()
 	svc, ok := m.engineServices[key]
 	if ok {
-		delete(m.services, key)
 		delete(m.engineServices, key)
 	}
 	m.mu.Unlock()
 
-	m.periodicHandler.RemoveState(key)
+	if kind := m.kindFor(key); kind != nil {
+		kind.Remove(key)
+	} else if ph := m.periodicHandler(); ph != nil {
+		ph.RemoveState(key)
+	}
+	m.clearServiceKind(key)
 
 	if ok {
 		m.cleanupServiceData(svc, bizType, actID)
@@ -596,6 +686,7 @@ func (m *Manager) forceCleanupOrphan(ctx context.Context, gameId int32, bizType 
 type ServiceInfo struct {
 	BizType     BizType
 	ActID       int32
+	RankType    int32 // 权威类型，来自类型记录/周期状态/配置
 	Config      engine.Config
 	Settled     bool
 	GroupCount  int32
@@ -629,6 +720,7 @@ func (m *Manager) ListServices(gameId int32, filterBizType BizType) []ServiceInf
 		result = append(result, ServiceInfo{
 			BizType:     bizType,
 			ActID:       cfg.ActID,
+			RankType:    m.RankTypeOf(cfg.GameID, bizType, cfg.ActID),
 			Config:      cfg,
 			Settled:     svc.IsSettled(),
 			GroupCount:  svc.GroupCount(),
@@ -699,13 +791,13 @@ func (m *Manager) GetMemberRankEntries(ctx context.Context, gameId int32, userID
 
 	type entryService struct {
 		key string
-		svc RankBizService
+		svc *engine.Service
 	}
 	lookups := make([]entryService, 0, len(entries))
 	m.mu.RLock()
 	for _, entry := range entries {
 		key := NewGameBizKey(gameId, entry.BizType, entry.ActID).String()
-		lookups = append(lookups, entryService{key: key, svc: m.services[key]})
+		lookups = append(lookups, entryService{key: key, svc: m.engineServices[key]})
 	}
 	m.mu.RUnlock()
 
