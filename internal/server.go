@@ -264,6 +264,19 @@ func (s *Server) OnInit() {
 	}
 	mongoTask.Init(mongodbmodule.Main.TakeSession(), config.Default.MongoCfg.Database)
 
+	// MongoDB 重连成功后重置 mongo 写队列的断路器：断路器熔断期间积压的任务
+	// 会在连接恢复后立即放行重试，无需再等 30s 半开探测周期。
+	mongodbmodule.Main.SetOnReconnect(func() {
+		q, ok := queue.GlobalQueueManager.GetQueue(queue.MongoWriteQueue)
+		if !ok {
+			return
+		}
+		if aq, ok := q.(*queue.AsyncQueue); ok {
+			zaplog.LoggerSugar.Infof("OnReconnect: MongoDB reconnected, reset circuit breaker of queue %s", queue.MongoWriteQueue)
+			aq.ResetCircuitBreaker()
+		}
+	})
+
 	// 协程池初始化
 	gpool.Global = gpool.New(defines.SocialServer.String(), 32, 5120)
 
